@@ -46,7 +46,7 @@ ANALYSTS = {"market", "sentiment", "news", "fundamentals"}
 DAY = "2024-02-29"
 SYNTHESIS_CASES = {
     "synthesis_low_risk", "synthesis_high_risk", "synthesis_wrong_market", "synthesis_wrong_financial",
-    "synthesis_missing_role", "synthesis_bear_length", "synthesis_label_only_roles", "synthesis_truncated",
+    "synthesis_missing_role", "synthesis_bear_length", "synthesis_bull_length", "synthesis_label_only_roles", "synthesis_truncated",
     "synthesis_budget_stop",
     "synthesis_wrong_instrument", "synthesis_foreign_result", "synthesis_no_budget", "synthesis_spoof_rating",
 }
@@ -500,6 +500,8 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                             "" if scenario == "synthesis_label_only_roles" and role in LABEL_ONLY_ROLES
                             else f"fixture-{role}-perspective"
                         )
+                        if role == "bull" and scenario == "synthesis_bull_length":
+                            finish, message["content"], completion_tokens, reasoning_tokens = "length", None, 1024, 900
                         break
 
         observation = {
@@ -806,6 +808,7 @@ def test_personal_entry_deepseek_wire(
     assert receipt["admitted_attempts"] == len(trace.read_text().splitlines()) <= 60
     assert receipt["financial_attempts"] == 3
     if not full:
+        assert "bull_response_diagnostics" not in receipt
         assert "bear_response_diagnostics" not in receipt
     assert_wire_policy(requests, full=full, quick=quick, effort=effort, limit=limit)
     order = Counter((row["analyst"], row["phase"]) for row in requests)
@@ -928,6 +931,7 @@ def assert_personal_research_outcome(receipt, folder, scenario, requests):
     assert section in report and "2_research/conclusion.md" in manifest["advisory_stages"]
     audit = json.loads((folder / "report" / "decision-audit.json").read_text(encoding="utf8"))
     assert not any(key.startswith("personal_research_conclusion") for key in audit)
+    assert "bull_response_diagnostics" not in audit
     assert "bear_response_diagnostics" not in audit
     calls = [row for row in requests if row["phase"] == "research_synthesis"]
     expected = {
@@ -935,6 +939,7 @@ def assert_personal_research_outcome(receipt, folder, scenario, requests):
         "synthesis_wrong_financial": "invalid_reference",
         "synthesis_missing_role": "missing_role",
         "synthesis_bear_length": "missing_role",
+        "synthesis_bull_length": "missing_role",
         "synthesis_label_only_roles": "missing_role",
         "synthesis_truncated": "submission_incomplete",
         "synthesis_budget_stop": "session_stopped",
@@ -979,9 +984,19 @@ def assert_personal_research_outcome(receipt, folder, scenario, requests):
                 reasoning_tokens=4096 if length else 0,
             )
         assert receipt["bear_response_diagnostics"] == expected_bear
+        bull_length = scenario == "synthesis_bull_length"
+        assert receipt["bull_response_diagnostics"] == {
+            "role": "bull",
+            "content_presence": "empty" if bull_length or scenario == "synthesis_label_only_roles" else "present",
+            "finish_reason": "length" if bull_length else "stop",
+            "completion_tokens": 1024 if bull_length else 12,
+            "reasoning_tokens": 900 if bull_length else 0,
+        }
         assert REASONING not in json.dumps(receipt)
-    if bear_label_only or scenario == "synthesis_label_only_roles":
-        absent = ("bear",) if bear_label_only else LABEL_ONLY_ROLES
+    if bear_label_only or scenario in {"synthesis_bull_length", "synthesis_label_only_roles"}:
+        absent = {"synthesis_bull_length": ("bull",), "synthesis_label_only_roles": LABEL_ONLY_ROLES}.get(
+            scenario, ("bear",)
+        )
         assert receipt.get("research_synthesis_role_diagnostics") == [
             {"role": role, "reason": "label_only"} for role in absent
         ]
@@ -995,6 +1010,28 @@ def assert_personal_research_outcome(receipt, folder, scenario, requests):
             "research_budget_or_transport_stopped", "deadline_exceeded", "research_synthesis",
         )
         assert "supplement_attempts" not in receipt
+
+
+def test_personal_bull_response_excludes_unknown_metadata_and_foreign_calls():
+    from uuid import uuid4
+
+    from langchain_core.outputs import ChatGeneration, LLMResult
+
+    from scripts.personal_bull_response import PersonalBullResponse
+
+    handler = PersonalBullResponse()
+    bull, bear = uuid4(), uuid4()
+    message = AIMessage(
+        content=PARTIAL, additional_kwargs={"reasoning_content": REASONING},
+        response_metadata={"finish_reason": PRIVATE_FIELD, "token_usage": {"completion_tokens": True}},
+    )
+    result = LLMResult(generations=[[ChatGeneration(message=message)]])
+    handler.on_chat_model_start({}, [], run_id=bull, metadata={"langgraph_node": "Bull Researcher"})
+    handler.on_chat_model_start({}, [], run_id=bear, metadata={"langgraph_node": "Bear Researcher"})
+    handler.on_llm_end(result, run_id=bear)
+    assert not handler.observation
+    handler.on_llm_end(result, run_id=bull)
+    assert handler.observation == {"role": "bull", "content_presence": "present"}
 
 
 def test_personal_bear_response_projection_bounds_metadata_and_retains_one_observation():

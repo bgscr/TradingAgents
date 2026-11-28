@@ -110,10 +110,11 @@ def news_page(raw, ticker, day, observed):
             isolate_invalid_sources=True,
         )
     except NewsResponseError as exc:
+        reason = exc.reason if type(exc.reason) is str else None
         counts = exc.source_selection
         status = "unverified"
         diagnostic = {"reason": "unknown"}
-        if exc.reason == "no_usable_articles" and counts is not None:
+        if reason == "no_usable_articles" and counts is not None:
             diagnostic = {"reason": "candidates_rejected", "selection_counts": counts.as_dict()}
             if counts.returned == 0:
                 diagnostic["reason"] = "no_candidates"
@@ -125,11 +126,11 @@ def news_page(raw, ticker, day, observed):
                 }
             if counts.outside_window == counts.returned:
                 status = "date_mismatch"
-        elif exc.reason == "business_failure":
+        elif reason == "business_failure":
             diagnostic["reason"] = "source_business_rejected"
-        elif exc.reason in _NEWS_RESPONSE_SHAPE_REJECTIONS:
-            diagnostic["reason"] = "unexpected_response"
-        elif exc.reason in {"invalid_article_date", "conflicting_article_duplicate"}:
+        elif reason in _NEWS_RESPONSE_SHAPE_REJECTIONS:
+            diagnostic = {"reason": "unexpected_response", "parser_subcode": reason}
+        elif reason in {"invalid_article_date", "conflicting_article_duplicate"}:
             diagnostic["reason"] = "candidates_rejected"
         return {"status": status, "index_diagnostic": diagnostic}
     articles = []

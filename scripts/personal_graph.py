@@ -349,7 +349,7 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
     from scripts.personal_observations import PersonalNews, snapshot_binding, supplement
 
     graph = state = binding = synthesis = None
-    bear_response = None
+    bull_response = bear_response = None
     personal_full = config.get("personal_mode") == "full"
     news = None
     if preparation is not None and "news" in config.get("personal_sources", ()):
@@ -425,7 +425,13 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
             graph = TradingAgentsGraph(
                 selected_analysts=ANALYSTS, config=config, instrument_symbol=ticker
             )
-            graph.graph = graph.graph.with_config(max_concurrency=1)
+            graph_options = {"max_concurrency": 1}
+            if personal_full:
+                from scripts.personal_bull_response import PersonalBullResponse
+
+                bull_response = PersonalBullResponse()
+                graph_options["callbacks"] = [bull_response]
+            graph.graph = graph.graph.with_config(**graph_options)
             capture_snapshot = preparation is not None and bool({
                 "margin_balance",
                 "eastmoney_fundflow_ratio",
@@ -484,6 +490,8 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
                 receipt["report_written"] = False
     except Exception:
         receipt["error"] = "research_or_publication_failed"
+    if bull_response is not None and bull_response.observation:
+        receipt["bull_response_diagnostics"] = bull_response.observation
     if bear_response:
         receipt["bear_response_diagnostics"] = bear_response
     budget = getattr(graph, "last_analysis_budget", None)

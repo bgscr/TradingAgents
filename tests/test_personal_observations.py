@@ -40,6 +40,7 @@ def page_bytes(ticker, when="2024-02-29 13:00:00", *, empty=False, url=None, bus
         ("future_time", "date_mismatch", "candidates_rejected", None),
         ("wrong_source", "unverified", "candidates_rejected", {"returned": 1, "source_rejected": 1}),
         ("wrong_callback", "unverified", "unexpected_response", None),
+        ("bad_json", "unverified", "unexpected_response", None),
         ("business_failure", "unverified", "source_business_rejected", None),
         ("unverified_status", "unverified", "unknown", None),
     ],
@@ -61,6 +62,8 @@ def test_news_provenance_and_time(case, status, reason, selection):
     )
     if case == "wrong_callback":
         raw = b"other" + raw[raw.index(b"(") :]
+    if case == "bad_json":
+        raw = raw[:raw.index(b"(") + 1] + private_marker.encode() + b")"
     result = full.news_page(raw, SYMBOL, DAY, stamp)
     assert result["status"] == status
     assert "普通测试正文" not in str(result) and "合成公告" not in str(result)
@@ -69,6 +72,8 @@ def test_news_provenance_and_time(case, status, reason, selection):
         assert "index_diagnostic" not in result
     else:
         expected = {"reason": reason}
+        if reason == "unexpected_response":
+            expected["parser_subcode"] = {"bad_json": "json_invalid", "wrong_callback": "callback_mismatch"}[case]
         if selection is not None:
             expected["selection_counts"] = dict.fromkeys((
                 "returned", "accepted", "source_rejected", "wrong_stock",
@@ -79,6 +84,17 @@ def test_news_provenance_and_time(case, status, reason, selection):
         assert result["coverage"] == "one_page"
         assert result["articles"][0]["published_at"] < result["observed_at"]
         assert result["articles"][0]["source"].startswith("https://finance.eastmoney.com/a/")
+
+
+def test_unknown_news_exception_never_enters_subcode(monkeypatch):
+    from tradingagents.dataflows import eastmoney_news
+
+    def reject(*args, **kwargs):
+        raise eastmoney_news.NewsResponseError("synthetic-private-unknown-parser-message")
+
+    monkeypatch.setattr(eastmoney_news, "parse_news_page", reject)
+    result = full.news_page(b"", SYMBOL, DAY, datetime.fromisoformat("2024-02-29T16:30:00+08:00"))
+    assert result == {"status": "unverified", "index_diagnostic": {"reason": "unknown"}}
 
 
 def test_publication_index_cannot_satisfy_article_evidence(monkeypatch):
