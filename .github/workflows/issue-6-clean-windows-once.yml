@@ -1,0 +1,127 @@
+name: Issue 6 clean Windows preflight
+
+'on':
+  push:
+    branches: ['ci/issue-6-clean-windows-once']
+    paths: ['.github/workflows/issue-6-clean-windows-once.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  clean-preflight:
+    if: github.event.created && !github.event.deleted && github.run_attempt == '1'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the source under acceptance
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: f0681b6340a7217c20b3dc4589b5244a7fffa159
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up CPython 3.13.7
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13.7'
+          architecture: x64
+
+      - name: Verify fresh source and install the documented extras
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -cne 'f0681b6340a7217c20b3dc4589b5244a7fffa159') { throw 'source_sha_mismatch' }
+          $psVersion = $PSVersionTable.PSVersion
+          if ($psVersion.Major -ne 7) { throw 'powershell_version_mismatch' }
+          foreach ($path in '.env', '.env.enterprise', '.venv', 'tradingagents.local.json', 'reports', 'results', 'data/cache', 'data/market_history', (Join-Path $HOME '.tradingagents')) {
+            if (Test-Path -LiteralPath $path) { throw 'unexpected_preexisting_installation_or_data' }
+          }
+          "source_sha=$sha"
+          "powershell_version=$psVersion"
+          'clean_checkout=true'
+          & python -I -B -m venv .venv *> $null
+          if ($LASTEXITCODE -ne 0) { throw 'venv_creation_failed' }
+          $python = '.\.venv\Scripts\python.exe'
+          $v = & $python -I -B -c "import platform, sys; assert sys.prefix != sys.base_prefix; print(platform.python_version())"
+          if ($LASTEXITCODE -ne 0 -or $v -cne '3.13.7') { throw 'venv_python_mismatch' }
+          "python_version=$v"
+          & $python -I -B -m pip --isolated --disable-pip-version-check install --no-cache-dir --progress-bar off -e '.[pit,dev]' *> $null
+          "pip_exit=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw 'editable_install_failed' }
+
+      - name: Verify the cold-cache result from the personal PowerShell launcher
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($path in '.env', '.env.enterprise', 'tradingagents.local.json', 'reports', 'results', 'data/cache', 'data/market_history') {
+            if (Test-Path -LiteralPath $path) { throw 'unexpected_preflight_input' }
+          }
+          $python = (Resolve-Path -LiteralPath '.venv/Scripts/python.exe').Path
+          $basePython = & $python -I -B -c 'import sys; print(sys._base_executable)'
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $basePython -PathType Leaf)) { throw 'base_python_unverified' }
+          $rules = @()
+          $guard = 'unavailable'
+          try {
+            try {
+              $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)
+              if ($profiles.Count -gt 0 -and @($profiles | Where-Object { [string]$_.Enabled -ne 'True' }).Count -eq 0) {
+                foreach ($exe in (@($python, $basePython) | Select-Object -Unique)) {
+                  $name = 'issue6-python-' + [guid]::NewGuid().ToString('N')
+                  New-NetFirewallRule -Name $name -DisplayName $name -Program $exe -Direction Outbound -Action Block -Profile Any -ErrorAction Stop | Out-Null
+                  $rules += $name
+                }
+                $guard = 'python_outbound_rules_added'
+              }
+            } catch { $guard = 'unavailable' }
+            "preflight_network_guard=$guard"
+
+            $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+            $info.UseShellExecute = $false
+            $info.WorkingDirectory = (Get-Location).Path
+            $info.Environment.Clear()
+            foreach ($key in 'SystemRoot','WINDIR','SYSTEMDRIVE','COMSPEC','PATH','PATHEXT','USERPROFILE','LOCALAPPDATA','APPDATA','TEMP','TMP','HOMEDRIVE','HOMEPATH','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS') {
+              $value = [Environment]::GetEnvironmentVariable($key)
+              if ($value) { $info.Environment[$key] = $value }
+            }
+            foreach ($arg in '-NoLogo','-NoProfile','-NonInteractive','-File','.\start_personal_research.ps1','-Ticker','600895.SH','-CheckOnly') {
+              $info.ArgumentList.Add($arg)
+            }
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            $process = [Diagnostics.Process]::Start($info)
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (!$process.WaitForExit(120000)) { $process.Kill($true); throw 'preflight_timed_out' }
+            $code = $process.ExitCode
+            $output = $stdout.GetAwaiter().GetResult().TrimEnd([char[]]"`r`n")
+            $null = $stderr.GetAwaiter().GetResult()
+            "check_exit=$code"
+            $hasReport = $false
+            foreach ($dir in 'reports','results') {
+              if ((Test-Path -LiteralPath $dir) -and @(Get-ChildItem -LiteralPath $dir -Recurse -Force -File).Count) { $hasReport = $true }
+            }
+            "report_generated=$($hasReport.ToString().ToLowerInvariant())"
+            if (!$output -or $output -match '[\r\n]') { throw 'single_json_line_required' }
+            try { $row = ConvertFrom-Json -InputObject $output -AsHashtable -ErrorAction Stop } catch { throw 'invalid_receipt_json' }
+            if ($row -isnot [Collections.IDictionary]) { throw 'invalid_receipt_shape' }
+            foreach ($key in 'mode','cache_issue','rating_status') {
+              $value = $row[$key]
+              if ($value -isnot [string] -or $value -cnotmatch '^[a-z_]{1,64}$') { $value = 'unset_or_unrecognized' }
+              "$key=$value"
+            }
+            if ($row.preflight_ready -isnot [bool]) { throw 'boolean_preflight_ready_required' }
+            "preflight_ready=$($row.preflight_ready.ToString().ToLowerInvariant())"
+            if ($code -ne 2 -or $row.mode -cne 'personal_research' -or $row.ticker -cne '600895.SS' -or
+                $row.preflight_ready -or $row.cache_issue -cne 'market_cache_missing' -or $row.rating_status -cne 'not_run' -or
+                $hasReport -or $row.missing_credentials -cnotcontains 'TUSHARE_TOKEN' -or $row.missing_credentials -cnotcontains 'DEEPSEEK_API_KEY') {
+              throw 'cold_install_acceptance_mismatch'
+            }
+            'provider_credentials_configured=false'
+          } finally {
+            foreach ($rule in $rules) { Remove-NetFirewallRule -Name $rule -ErrorAction Stop }
+          }
