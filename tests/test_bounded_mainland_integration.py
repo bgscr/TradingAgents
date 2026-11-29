@@ -12,11 +12,23 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
 
+from tests.bounded_finance_process_fixture import install_finance_process
+from tests.bounded_release_fixture import synthetic_release_check
+
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def bounded_root():
+    # Calendar receipts bind the real source root to the market and coordinator
+    # files. Give each case fresh stores inside that root, as in a bounded run.
+    with TemporaryDirectory(dir=ROOT, prefix=".bounded-test-") as directory:
+        yield Path(directory)
 
 
 def load_entry():
@@ -27,9 +39,10 @@ def load_entry():
     return module
 
 
-def setup_session(tmp_path, monkeypatch, *, ticker='601328.SS'):
+def setup_session(tmp_path, monkeypatch, *, ticker='601328.SS', calendar_authorized=False):
     import cli.main as cli
-    from tests.test_analysis_budget_e2e import _clear_client_cache, _seed_calendar
+    from tests.test_analysis_budget import clear_model_client_cache
+    from tests.test_analysis_budget_e2e import _seed_calendar
     from tradingagents.default_config import DEFAULT_CONFIG
     from tradingagents.market_history.config import MarketHistoryConfig
     from tradingagents.market_history.coordinator import (
@@ -40,7 +53,7 @@ def setup_session(tmp_path, monkeypatch, *, ticker='601328.SS'):
 
     module = load_entry()
     root = module.reserve_session(tmp_path / 'sessions')
-    session = module.Session(root, source=ROOT)
+    session = module.Session(root, source=ROOT, calendar_authorized=calendar_authorized)
     # Only replace filesystem fixture locations. Policy, readiness and actual SQLite are real.
     session.paths.update(data_cache_dir=tmp_path / 'cache', market_history_database_path=tmp_path / 'history.sqlite3',
                          market_history_payload_root=tmp_path / 'payloads', market_history_backup_root=tmp_path / 'backups')
@@ -54,7 +67,7 @@ def setup_session(tmp_path, monkeypatch, *, ticker='601328.SS'):
         coordinator.configure_operator_ceiling(upstream_service_id=upstream_id,
             minimum_interval=timedelta(seconds=1.5), allow_prewarming=False, configured_at=datetime.now(timezone.utc))
         coordinator.close()
-    _clear_client_cache()
+    clear_model_client_cache()
     for key, value in {'TUSHARE_TOKEN': 'public-synthetic-only', 'DEEPSEEK_API_KEY': 'public-synthetic-only',
         'TRADINGAGENTS_LLM_PROVIDER': 'deepseek', 'TRADINGAGENTS_QUICK_THINK_LLM': 'deepseek-flash',
         'TRADINGAGENTS_DEEP_THINK_LLM': 'deepseek-v4-pro', 'TRADINGAGENTS_LLM_BACKEND_URL': 'https://api.deepseek.com',
@@ -99,6 +112,7 @@ def install_wires(monkeypatch):
     def model(transport, request, family):
         body = json.loads(request.content)
         assert body['reasoning_effort'] == 'high' and body['max_tokens'] == 65536
+        prior_finalizers = wire.phases['market_finalizer']
         reply = original_model(transport, request, family)
         if wire.loop_market:
             data = reply.json()
@@ -110,7 +124,7 @@ def install_wires(monkeypatch):
         if wire.expire_session is not None:
             wire.expire_session.deadline_monotonic = 0
             active_budget()._session_monotonic_deadline = 0
-        if wire.fail_market and wire.phases['market_finalizer']:
+        if wire.fail_market and wire.phases['market_finalizer'] > prior_finalizers:
             data = reply.json()
             data['choices'][0]['message']['content'] = '{}'
             return family.Response(200, request=request, json=data)
@@ -166,14 +180,16 @@ def install_wires(monkeypatch):
     return wire
 
 
-def test_real_menu_identity_calendar_and_coordinator_precheck(tmp_path, monkeypatch):
-    module, session, cli, config = setup_session(tmp_path, monkeypatch)
+def test_real_menu_identity_calendar_and_coordinator_precheck(bounded_root, monkeypatch):
+    module, session, cli, config = setup_session(bounded_root, monkeypatch, calendar_authorized=True)
     from tradingagents.analysis_budget import analysis_preparation_scope
     with analysis_preparation_scope(config):
         session.selection = cli.get_user_selections()
         module.validate_selection(session.selection)
     prepared = session.precheck(config)
     assert prepared['analysis_allowed_data_vendors'] == ['tushare', 'akshare']
+    assert session.check_calendar_handoff(prepared) == 0
+    assert not (session.root / 'calendar-admission.json').exists()
     assert session.selection['ticker'] == '601328.SS'
     assert json.loads((session.root / 'precheck.json').read_text())['issues'] == []
     assert session.storage.cache.name == 'current-financial-statements.sqlite3'
@@ -280,14 +296,36 @@ def test_real_cross_process_finance_reuses_original_views_and_timestamps(tmp_pat
     assert json.loads((second.root / 'refresh/live.json').read_text())['views'] == live['views']
 
 
+def test_simulated_finance_process_reuses_original_views_and_timestamps(bounded_root, monkeypatch):
+    module, session, cli, config = setup_session(bounded_root, monkeypatch, calendar_authorized=True)
+    session.selection = cli.get_user_selections()
+    session.precheck(config)
+    install_finance_process(bounded_root, monkeypatch, module)
+    assert session.refresh() == [3, 0]
+    live = json.loads((session.root / 'refresh/live.json').read_text())
+    reuse = json.loads((session.root / 'refresh/reuse.json').read_text())
+    assert (live['pid'], reuse['pid']) == ('simulated-acquisition', 'simulated-reuse')
+    assert live['views'] == reuse['views'] and len(live['views']) == 6
+    assert reuse['physical_requests'] == reuse['client_attempts'] == 0
+    # A second independent ordinary session may use this still-valid cache without renewing it.
+    second = module.Session(module.reserve_session(bounded_root / 'sessions'), source=ROOT, calendar_authorized=True)
+    for key in ('data_cache_dir', 'market_history_database_path', 'market_history_payload_root', 'market_history_backup_root'):
+        second.paths[key] = session.paths[key]
+    second.clock = module.SharedSessionClock()
+    second.selection = dict(session.selection)
+    second.precheck(config)
+    assert second.refresh() == [0, 0]
+    assert json.loads((second.root / 'refresh/live.json').read_text())['views'] == live['views']
+
+
 @pytest.mark.parametrize('failure', [None, 'critical', 'deadline', 'count'])
-def test_complete_cli_graph_and_terminal_safety(tmp_path, monkeypatch, failure):
-    module, session, cli, config = setup_session(tmp_path, monkeypatch)
+def test_complete_cli_graph_and_terminal_safety(bounded_root, monkeypatch, failure):
+    module, session, cli, config = setup_session(bounded_root, monkeypatch, calendar_authorized=True)
     if failure == 'count':
         # A synthetic longer graph permits observing the unchanged 60-send ceiling;
         # the retained first trial hit the separate default 100-step graph limit first.
         config['max_recur_limit'] = 200
-    install_finance_children(tmp_path, monkeypatch, module)
+    install_finance_process(bounded_root, monkeypatch, module)
     wire = install_wires(monkeypatch)
     wire.fail_market = failure == 'critical'
     wire.loop_market = failure == 'count'
@@ -297,12 +335,18 @@ def test_complete_cli_graph_and_terminal_safety(tmp_path, monkeypatch, failure):
     originals = (cli.get_user_selections, cli._build_run_config, AnalysisBudget.bind_checkpoint,
                  ConditionalLogic.should_continue_market)
     source_checks = []
-    result = session.execute(cli, config, verify_sources=lambda: source_checks.append(True))
-    (tmp_path / 'observed.json').write_text(json.dumps({'result':result, 'phases':dict(wire.phases),
+    check_release = synthetic_release_check(bounded_root, module)
+
+    def verify_sources():
+        check_release()
+        source_checks.append(session.phase)
+
+    result = session.execute(cli, config, verify_sources=verify_sources)
+    (bounded_root / 'observed.json').write_text(json.dumps({'result':result, 'phases':dict(wire.phases),
         'model_count':len(wire.model_calls), 'https':wire.actual_https,
         'public_hosts':[host for host, *_ in wire.data_calls]}, indent=2), encoding='utf-8')
     assert result['financial_requests'] == [3, 0]
-    assert len(source_checks) == 2
+    assert source_checks == ['precheck', 'precheck', 'financial_preparation']
     assert originals == (cli.get_user_selections, cli._build_run_config, AnalysisBudget.bind_checkpoint,
                          ConditionalLogic.should_continue_market)
     assert not any(endpoint in {'balancesheet','income','cashflow'} for endpoint in wire.actual_https)
@@ -316,31 +360,34 @@ def test_complete_cli_graph_and_terminal_safety(tmp_path, monkeypatch, failure):
         budget = result['analysis_budget']
         assert budget['model_attempts'] == len(wire.model_calls)
         assert budget['admitted_attempts'] == len(wire.model_calls) + len(wire.actual_https) + len(wire.data_calls)
-        assert budget['admitted_attempts'] <= 60
+        assert result['total_external_attempts'] == sum(result['financial_requests']) + result['calendar_requests'] + budget['admitted_attempts'] <= 60
         assert any(gap['reason'] == 'user_disabled' for gap in budget['data_gaps'])
     else:
         assert result['status'] == 'stopped'
         assert not wire.phases['research_plan'] and not wire.phases['trader']
         if failure == 'critical':
+            assert result['reason'] == 'critical_evidence_failure', result['primary_error']
             stopped = json.loads((session.root / 'critical-stop.json').read_text())
             assert stopped['analyst'] == 'market' and stopped['subsequent_analysis_sends_allowed'] is False
         elif failure == 'deadline':
             assert len(wire.model_calls) == 1
         else:
             assert result['primary_error']['budget_reason'] == 'call_limit_exceeded'
-            assert len(wire.model_calls) + len(wire.actual_https) + len(wire.data_calls) == 60
+            assert sum(result['financial_requests']) + result['calendar_handoff']['calendar_calls'] + len(wire.model_calls) + len(wire.actual_https) + len(wire.data_calls) == 60
     assert all(body['max_tokens'] == 65536 and body['reasoning_effort'] == 'high' for body in wire.model_calls)
     assert result['resume'] is False
 
 
-def test_production_graph_success_and_degraded_renderer_without_native_publication(tmp_path, monkeypatch):
+def test_production_graph_success_and_degraded_renderer_without_native_publication(bounded_root, monkeypatch):
     """Independent Graph/renderer coverage; does not replace the blocked CLI publish check."""
-    module, session, cli, config = setup_session(tmp_path, monkeypatch)
-    install_finance_children(tmp_path, monkeypatch, module)
+    module, session, cli, config = setup_session(bounded_root, monkeypatch, calendar_authorized=True)
+    install_finance_process(bounded_root, monkeypatch, module)
     wire = install_wires(monkeypatch)
     session.selection = cli.get_user_selections()
     config = session.precheck(config)
     assert session.refresh() == [3,0]
+    config = session.configure(config, selection=session.selection)
+    assert config['analysis_max_calls'] == 57
     from tests.test_analysis_budget_e2e import _close
     from tradingagents import reporting
     from tradingagents.graph.trading_graph import TradingAgentsGraph
@@ -360,20 +407,20 @@ def test_production_graph_success_and_degraded_renderer_without_native_publicati
             rendered = reporting.render_decision_report(decision, terminal, evidence, financial)
             rendered += '\n' + reporting.budget_data_gap_markdown(state)
             assert decision.decision_id in rendered and 'DATA_UNAVAILABLE' in rendered
-            (tmp_path / 'renderer-only.md').write_text(rendered, encoding='utf-8')
+            (bounded_root / 'renderer-only.md').write_text(rendered, encoding='utf-8')
             budget = graph.last_analysis_budget
             assert budget['admitted_attempts'] == len(wire.model_calls) + len(wire.actual_https) + len(wire.data_calls)
-            assert budget['admitted_attempts'] <= 60 and budget['stop_reason'] == 'completed'
+            assert budget['admitted_attempts'] <= 57 and budget['stop_reason'] == 'completed'
             assert wire.phases['research_plan'] == wire.phases['trader'] == 1
             assert {body['model'] for body in wire.model_calls} == {'deepseek-flash','deepseek-v4-pro'}
-            (tmp_path / 'graph-only-result.json').write_text(json.dumps({'terminal':state['terminal_outcome_kind'],
+            (bounded_root / 'graph-only-result.json').write_text(json.dumps({'terminal':state['terminal_outcome_kind'],
                 'budget':budget, 'phases':dict(wire.phases), 'real_security_qualified':False,
                 'native_cli_publication_verified':False},indent=2),encoding='utf-8')
         finally:
             _close(graph)
 
-def test_explicit_selection_matches_menu_shape_then_uses_real_precheck(tmp_path, monkeypatch):
-    module, session, cli, config = setup_session(tmp_path, monkeypatch)
+def test_explicit_selection_matches_menu_shape_then_uses_real_precheck(bounded_root, monkeypatch):
+    module, session, cli, config = setup_session(bounded_root, monkeypatch, calendar_authorized=True)
     from tradingagents.analysis_budget import analysis_preparation_scope
     with analysis_preparation_scope(config):
         expected = cli.get_user_selections()
@@ -392,8 +439,8 @@ def test_explicit_selection_matches_menu_shape_then_uses_real_precheck(tmp_path,
     assert json.loads((session.root / 'precheck.json').read_text())['issues'] == []
 
 
-def test_explicit_selection_still_rejects_missing_snapshot_before_finance(tmp_path, monkeypatch):
-    module, session, cli, config = setup_session(tmp_path, monkeypatch, ticker='600919.SS')
+def test_explicit_selection_still_rejects_missing_snapshot_before_finance(bounded_root, monkeypatch):
+    module, session, cli, config = setup_session(bounded_root, monkeypatch, calendar_authorized=True, ticker='600919.SS')
     session.bank_snapshot = '0' * 32 + ':' + '0' * 64
     def unexpected():
         pytest.fail('menu or finance entered after explicit selection / failed identity')
@@ -407,3 +454,19 @@ def test_explicit_selection_still_rejects_missing_snapshot_before_finance(tmp_pa
     assert not (session.root / 'configuration.json').exists()
     assert session.selection['ticker'] == '600919.SS'
     assert session.selection['analysis_date'] == '2026-11-01'
+
+
+def test_synthetic_release_rejects_wrong_root_drift_and_missing(bounded_root):
+    entry = load_entry()
+    verify = synthetic_release_check(bounded_root, entry)
+    verify()
+    manifest = entry.read_json(bounded_root / 'synthetic-manifest.json')
+    with pytest.raises(entry.Stop, match='installation_root_mismatch'):
+        entry.verify_release(manifest)
+    staged = bounded_root / 'synthetic-release/scripts/session_token_pipe.py'
+    staged.write_bytes(b'# synthetic drift\n')
+    with pytest.raises(entry.Stop, match='bound_source_changed'):
+        verify()
+    staged.rename(staged.with_suffix('.absent'))
+    with pytest.raises(entry.Stop, match='missing_bound_file'):
+        verify()
