@@ -428,9 +428,11 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
             graph_options = {"max_concurrency": 1}
             if personal_full:
                 from scripts.personal_bull_response import PersonalBullResponse
+                from tradingagents.personal_research_conclusion import PersonalTraderArgument
 
                 bull_response = PersonalBullResponse()
-                graph_options["callbacks"] = [bull_response]
+                trader_argument = PersonalTraderArgument()
+                graph_options["callbacks"] = [bull_response, trader_argument]
             graph.graph = graph.graph.with_config(**graph_options)
             capture_snapshot = preparation is not None and bool({
                 "margin_balance",
@@ -455,7 +457,9 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
                         # travels separately and shares the active session's transport budget.
                         state = completed_state
                         stop_stage = "research_synthesis"
-                        synthesis = synthesize_personal_research(completed_state, graph.deep_thinking_llm)
+                        synthesis = synthesize_personal_research(
+                            completed_state, graph.deep_thinking_llm, trader_argument=trader_argument,
+                        )
                     return value
 
                 graph._run_graph = run_with_binding

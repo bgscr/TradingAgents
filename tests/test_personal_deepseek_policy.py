@@ -28,6 +28,7 @@ from tradingagents.evidence import (
 )
 from tradingagents.personal_research_conclusion import (
     PersonalResearchConclusion,
+    PersonalTraderArgument,
     _stages,
     render_personal_research_conclusion,
 )
@@ -113,6 +114,7 @@ def _fundamental_wire_schema(prompt):
 
 
 ROLE_ARGUMENT = "息差改善仍需观察贷款质量。"
+TRADER_SIZING = "先建小仓。\n\n**Reasoning**: 波动下降后再逐步调整。"
 ROLE_MESSAGES = {
     "space": ("bull", " \n\t", None),
     "repeated_label": ("bull", "Bull Analyst: \nBull Analyst:", None),
@@ -125,6 +127,14 @@ ROLE_MESSAGES = {
                                  {"type": "text", "text": ROLE_ARGUMENT}], ROLE_ARGUMENT),
     "manager_template": ("manager", {"recommendation": "Buy", "rationale": " ", "strategic_actions": ""}, None),
     "trader_template": ("trader", {"action": "Hold", "reasoning": " ", "entry_price": 10}, None),
+    "trader_empty_sizing": ("trader", {"action": "Hold", "reasoning": "", "position_sizing": TRADER_SIZING}, None),
+    "trader_space_sizing": ("trader", {"action": "Hold", "reasoning": " \n\t", "position_sizing": TRADER_SIZING}, None),
+    "trader_body_sizing": ("trader", {"action": "Hold", "reasoning": "### 风险\n" + ROLE_ARGUMENT,
+                                      "position_sizing": TRADER_SIZING}, ROLE_ARGUMENT),
+    "trader_fallback_sizing": ("trader", "**Position Sizing**: 分批建仓。\n控制每笔仓位。", None),
+    "trader_fallback_body": ("trader", "**Reasoning**:\n### 风险\n" + ROLE_ARGUMENT, ROLE_ARGUMENT),
+    "trader_fallback_action": ("trader", "**Action**: Hold\n\n" + ROLE_ARGUMENT, ROLE_ARGUMENT),
+    "trader_fallback_inline": ("trader", "**Action**: Hold — " + ROLE_ARGUMENT, ROLE_ARGUMENT),
 }
 
 
@@ -157,16 +167,16 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
 
         synthesize = personal_research_conclusion.synthesize_personal_research
 
-        def test_synthesis_boundary(state, llm):
+        def test_synthesis_boundary(state, llm, **kwargs):
             if scenario == "synthesis_wrong_instrument":
-                return synthesize(dict(state, company_of_interest="000001.SZ"), llm)
+                return synthesize(dict(state, company_of_interest="000001.SZ"), llm, **kwargs)
             if scenario == "synthesis_foreign_result":
-                return replace(synthesize(state, llm), audit_digest="f" * 64)
+                return replace(synthesize(state, llm, **kwargs), audit_digest="f" * 64)
             budget = active_budget()
             maximum = budget.max_calls
             budget.max_calls = budget.receipt()["admitted_attempts"]
             try:
-                return synthesize(state, llm)
+                return synthesize(state, llm, **kwargs)
             finally:
                 budget.max_calls = maximum
 
@@ -503,11 +513,14 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
             )
         elif "TraderProposal" in names:
             phase = "trader"
-            finish = tool("TraderProposal", wire_content if selected_role == "trader" else
-                          {"action": "Buy", "reasoning": "fixture-trader-perspective"})
+            if not (role_case or "").startswith("trader_fallback_"):
+                finish = tool("TraderProposal", wire_content if selected_role == "trader" else
+                              {"action": "Buy", "reasoning": "fixture-trader-perspective"})
         elif scenario in SYNTHESIS_CASES:
             prompt = body["messages"][0].get("content") or ""
-            if "You are a Bear Analyst" in prompt:
+            if (role_case or "").startswith("trader_fallback_") and "You are a trading agent" in prompt:
+                phase, message["content"] = "trader_fallback", wire_content
+            elif "You are a Bear Analyst" in prompt:
                 phase = "bear_researcher"
                 if scenario == "synthesis_bear_length":
                     finish, message["content"], completion_tokens, reasoning_tokens = "length", None, 4096, 4096
@@ -1139,13 +1152,48 @@ def test_personal_synthesis_requires_role_argument(case, tmp_path, monkeypatch, 
     assert receipt["rating_status"] == "validated_decision"
     audit = json.loads((folder / "report/decision-audit.json").read_bytes())
     assert audit["trading_decision"]["rating"] == "Hold"
+    if role == "trader":
+        assert sum(row["phase"] == "trader" for row in requests) == 1
+        assert sum(row["phase"] == "trader_fallback" for row in requests) == int(case.startswith("trader_fallback_"))
+        if case in {"trader_empty_sizing", "trader_space_sizing", "trader_body_sizing"}:
+            from tradingagents.agents.schemas import TraderProposal, render_trader_proposal
+
+            plan = render_trader_proposal(TraderProposal(**ROLE_MESSAGES[case][1]))
+            report = next((folder / "report").rglob("trader.md")).read_text(encoding="utf8")
+            assert plan in report
+            assert TRADER_SIZING not in json.dumps(receipt, ensure_ascii=False)
     assert sum(row["phase"] == "research_synthesis" for row in requests) == int(expected is not None)
     if expected is None:
         assert receipt["research_synthesis_reason"] == "missing_role"
         assert [issue["role"] for issue in receipt["research_synthesis_role_diagnostics"]] == [role]
+        if role == "trader":
+            assert receipt["research_synthesis_role_diagnostics"] == [{"role": "trader", "reason": "label_only"}]
     else:
         assert receipt["research_synthesis_status"] == "research_conclusion"
     assert REASONING not in json.dumps(receipt)
+
+
+def test_structured_trader_observation_requires_matching_node_run_and_plan():
+    from tradingagents.agents.schemas import TraderProposal, render_trader_proposal
+
+    obs = PersonalTraderArgument()
+    proposal = TraderProposal(action="Hold", reasoning=ROLE_ARGUMENT, position_sizing=TRADER_SIZING)
+    plan = render_trader_proposal(proposal)
+    state = {"run_id": "first", "trader_advisory_direction": {}, "trader_investment_plan": plan}
+
+    def reason(**updates):
+        _, issues = _stages(dict(state, **updates), obs)
+        return next((issue.reason for issue in issues if issue.role == "trader"), None)
+
+    obs.on_chain_start({}, state, run_id="node", name="Trader", metadata={"langgraph_node": "Trader"})
+    obs.on_chain_end(proposal, run_id="unrelated", parent_run_id="other-node")
+    assert reason() == "invalid_state"
+    obs.on_chain_end(proposal, run_id="parser", parent_run_id="node")
+    obs.on_chain_end({}, run_id="node")
+    assert reason() is None
+    assert reason(run_id="second") == reason(trader_investment_plan=plan + "!") == "invalid_state"
+    obs.on_chain_start({}, dict(state, run_id="second"), run_id="next", name="Trader", metadata={"langgraph_node": "Trader"})
+    assert reason(run_id="second") == "invalid_state"
 
 
 @pytest.mark.parametrize(("body", "usable"), [

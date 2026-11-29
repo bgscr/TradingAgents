@@ -3,11 +3,14 @@
 import json
 import re
 from dataclasses import dataclass
+from hashlib import sha256
 from html import escape
 from typing import Literal
 
+from langchain_core.callbacks import BaseCallbackHandler
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from tradingagents.agents.schemas import TraderProposal, render_trader_proposal
 from tradingagents.agents.utils.structured import (
     bind_required_structured,
     invoke_required_structured,
@@ -112,7 +115,8 @@ _DISPLAY_PREFIX = re.compile(
 )
 
 
-def _has_role_argument(role, text):
+def _has_role_argument(role, text, *, trader_freetext=False):
+    narrative = True
     for line in text.splitlines():
         # Strip display markup only in this predicate. A sentence is still an
         # argument when styled as a heading; its original formatting is retained.
@@ -121,6 +125,18 @@ def _has_role_argument(role, text):
         while prefix := _DISPLAY_PREFIX.match(line, offset):
             offset = prefix.end()
             heading = (prefix["heading"] or "").casefold()
+            if trader_freetext:
+                if heading == "reasoning":
+                    narrative = True
+                elif heading == "position sizing":
+                    narrative = False
+                elif heading in {"action", "final transaction proposal"}:
+                    narrative = True  # A direction may have an inline explanation.
+                elif heading in {"entry price", "stop loss"}:
+                    # These are single-line fields; the next line can be ordinary prose.
+                    narrative = True
+                    offset = len(line)
+                    break
             if role in {"manager", "trader"} and heading in {"action", "recommendation", "final transaction proposal"}:
                 if line[offset:].casefold() in _DIRECTION_VALUES:
                     offset = len(line)
@@ -130,12 +146,52 @@ def _has_role_argument(role, text):
             ):
                 offset = len(line)
                 break
-        if any(char.isalnum() for char in line[offset:]):
+        if narrative and any(char.isalnum() for char in line[offset:]):
             return True
     return False
 
 
-def _stages(state):
+class PersonalTraderArgument(BaseCallbackHandler):
+    """Bind the parsed reasoning check to the exact plan the graph retained."""
+
+    def __init__(self):
+        self.trader_node = None
+        self.state_run = None
+        self.plan_digest = None
+        self.has_reasoning = False
+
+    def on_chain_start(self, serialized, inputs, *, run_id, name=None, metadata=None, **kwargs):
+        if name == "Trader" and (metadata or {}).get("langgraph_node") == "Trader":
+            self.trader_node = run_id
+            self.state_run = inputs.get("run_id") if isinstance(inputs, dict) else None
+            self.plan_digest = None
+            self.has_reasoning = False
+
+    def on_chain_end(self, outputs, *, run_id, parent_run_id=None, **kwargs):
+        if run_id == self.trader_node:
+            self.trader_node = None
+        elif self.trader_node is not None and parent_run_id == self.trader_node and isinstance(outputs, TraderProposal):
+            self.has_reasoning = _has_role_argument("trader", outputs.reasoning)
+            self.plan_digest = sha256(render_trader_proposal(outputs).encode("utf8", "surrogatepass")).digest()
+
+    def matches(self, run, plan):
+        return (
+            bool(run) and run == self.state_run
+            and self.plan_digest == sha256(plan.encode("utf8", "surrogatepass")).digest()
+        )
+
+
+def _role_argument_issue(role, body, state, trader_argument):
+    if role == "trader" and state.get("trader_advisory_direction") is not None:
+        if trader_argument is None or not trader_argument.matches(state.get("run_id"), body):
+            return "invalid_state"
+        usable = trader_argument.has_reasoning
+    else:
+        usable = _has_role_argument(role, body, trader_freetext=role == "trader")
+    return None if usable else "label_only"
+
+
+def _stages(state, trader_argument=None):
     fields = {
         "bull": ("investment_debate_state", "bull_history", "Bull Analyst:"),
         "bear": ("investment_debate_state", "bear_history", "Bear Analyst:"),
@@ -161,16 +217,16 @@ def _stages(state):
         elif re.fullmatch(r"[^:\n]+(?: Analyst| Researcher):", text):
             # Preserve the existing rejection without attributing an unfamiliar label.
             reason = "invalid_state"
-        elif not _has_role_argument(role, text):
-            reason = "label_only"
         else:
-            stages[role] = {"role": role, "text": text}
-            continue
+            reason = _role_argument_issue(role, body, state, trader_argument)
+            if reason is None:
+                stages[role] = {"role": role, "text": text}
+                continue
         issues.append(ResearchRoleDiagnostic(role=role, reason=reason))
     return stages, tuple(issues)
 
 
-def synthesize_personal_research(state, llm):
+def synthesize_personal_research(state, llm, *, trader_argument=None):
     """Return an independent opinion, with one attempt on the existing budget."""
     try:
         decision = authorized_trading_decision_from_state(state)
@@ -204,7 +260,7 @@ def synthesize_personal_research(state, llm):
         return PersonalResearchConclusion.for_state(state, reason="missing_validated_evidence")
     if not market or not financial:
         return PersonalResearchConclusion.for_state(state, reason="missing_validated_evidence")
-    stages, role_diagnostics = _stages(state)
+    stages, role_diagnostics = _stages(state, trader_argument)
     if role_diagnostics:
         return PersonalResearchConclusion.for_state(
             state, reason="missing_role", role_diagnostics=role_diagnostics,
