@@ -334,3 +334,66 @@ def test_unrecognized_headers_are_not_copied_into_receipts(tmp_path, bounded_pag
     receipt = (tmp_path / "capture.json").read_text(encoding="utf-8")
     assert "SYNTHETIC-SECRET" not in receipt
     assert {"content_type", "content_encoding"}.isdisjoint(json.loads(receipt))
+
+
+def test_raw_count_is_observed_even_when_response_exceeds_requested_page_size(tmp_path, bounded_page):
+    page, _ = bounded_page
+    dates = ["2026-10-10 12:00:00"] * 11
+    result = diagnostic.capture(tmp_path, get=page("600895", dates=dates), **SCOPE)
+
+    assert result["request_count"] == 1
+    assert result["raw_count"] == 11
+    assert result["raw_count_saturated"] is False
+    assert result["checks"]["retention"]["reason"] == "article_limit"
+    assert result["checks"]["parser"]["status"] == "not_started"
+    assert result["selection"]["status"] == "not_observed"
+    assert result["checks"]["production"]["reason"] == "artifact_unavailable"
+    assert "artifact_sha256" not in result
+    assert result["capture_passed"] is result["body_saved"] is False
+    assert not (tmp_path / "public-response.bin").exists()
+
+
+def test_full_page_of_ten_in_window_rows_is_admitted(tmp_path, bounded_page):
+    page, bodies = bounded_page
+    dates = ["2026-10-10 12:00:00"] * 10
+    result = diagnostic.capture(tmp_path, get=page("600895", dates=dates), **SCOPE)
+
+    assert result["request_count"] == 1
+    assert result["raw_count"] == result["selection"]["accepted_count"] == 10
+    assert result["selection"]["counts_saturated"] is False
+    assert result["checks"]["production"]["reason"] == "artifact_available"
+    assert result["capture_passed"] is True
+    assert (tmp_path / "public-response.bin").read_bytes() == bodies[0]
+
+
+@pytest.mark.parametrize("dates,filtered,invalid", [
+    (["2026-10-05 00:00:00", "2026-10-12 23:59:59", "2026-10-13 00:00:00"], 2, 0),
+    (["2026-10-01 00:00:00"], 0, 0),
+    (["", "invalid-date"], 0, 2),
+])
+def test_counts_observe_actual_production_window(tmp_path, bounded_page, dates, filtered, invalid):
+    page, bodies = bounded_page
+    result = diagnostic.capture(tmp_path, get=page("600895", dates=dates), **SCOPE)
+
+    assert result["request_count"] == 1
+    assert result["raw_count"] == len(dates)
+    assert result["selection"] == {
+        "status": "observed",
+        "excluded_counts": {
+            "undated": invalid, "outside_window": len(dates) - filtered - invalid,
+            "malformed": 0, "wrong_stock": 0,
+        },
+        "accepted_count": filtered, "coverage": "unknown", "counts_saturated": False,
+    }
+    assert result["body_saved"] is True
+    assert (tmp_path / "public-response.bin").read_bytes() == bodies[0]
+    assert result["capture_passed"] == bool(filtered)
+    assert result["acceptance_passed"] is False
+    if filtered:
+        assert result["checks"]["parser"]["reason"] == "associated_in_window_articles"
+        assert result["checks"]["production"]["reason"] == "artifact_available"
+        assert result["artifact_sha256"]
+    else:
+        assert result["checks"]["parser"]["reason"] == "no_usable_articles"
+        assert result["checks"]["production"]["reason"] == "artifact_unavailable"
+        assert "artifact_sha256" not in result

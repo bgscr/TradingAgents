@@ -344,42 +344,6 @@ def test_projection_expansion_respects_replay_size_limit(tmp_path):
     assert not result["projection_saved"]
 
 
-def test_raw_count_is_observed_even_when_response_exceeds_requested_page_size(tmp_path):
-    from tradingagents import news_diagnostic as diagnostic
-
-    result = diagnostic.capture(
-        tmp_path, get=synthetic_get(dates=["2026-10-10 12:00:00"] * 11),
-        start="2026-10-05", end="2026-10-12",
-    )
-    assert result["articles"]["raw"]["count"] == 11
-    assert result["checks"]["retention"]["reason"] == "article_limit"
-    assert result["checks"]["production"]["status"] == "passed"
-    assert not result["body_saved"]
-
-
-@pytest.mark.parametrize("dates,filtered,invalid", [
-    (["2026-10-05 00:00:00", "2026-10-12 23:59:59", "2026-10-13 00:00:00"], 2, 0),
-    (["2026-10-01 00:00:00"], 0, 0),
-    (["", "invalid-date"], 0, 2),
-])
-def test_counts_observe_actual_production_window(tmp_path, dates, filtered, invalid):
-    from tradingagents import news_diagnostic as diagnostic
-
-    result = diagnostic.capture(
-        tmp_path, get=synthetic_get(dates=dates), start="2026-10-05", end="2026-10-12",
-    )
-    assert result["articles"]["raw"]["count"] == len(dates)
-    assert result["articles"]["sdk"]["invalid_dates"] == invalid
-    assert result["articles"]["filtered"]["count"] == filtered
-    assert result["capture_passed"] == bool(filtered)
-    assert result["body_saved"]  # capture precedes production date admission
-    assert not result["acceptance_passed"]  # capture alone is not replay acceptance
-    if not filtered:
-        assert result["articles"]["filtered"]["date_min"] is None
-        assert result["checks"]["production"]["status"] == "failed"
-        assert result["outcomes"] == ["no_data"]
-
-
 @pytest.mark.parametrize("status", [302, 403, 500])
 def test_http_failure_never_claims_sdk_or_capture_success(tmp_path, status):
     from tradingagents import news_diagnostic as diagnostic
