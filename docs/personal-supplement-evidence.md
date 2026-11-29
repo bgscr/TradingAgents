@@ -33,11 +33,11 @@ Personal Full 成功发布核心报告并写完最终用量后，可以从同一
 
 ## 本地双仓公告导出实验（v2）
 
-本地 MyAgentSearch 分支 `feat/tradingagents-announcement-export` 提供 `agent-reach announcement-export`。本次配对的生产者提交是 `d86d4bd3c468b6bcf09940dc41f610baefd38028`。消费者单独固定了已审查适配模块的 LF 归一化 SHA-256。单凭文件中的版本字段或摘要不能鉴别程序身份；下方联测先核对两个工作树干净且 HEAD 与指定提交相符。v1 继续使用自己的固定版本。v2 需要显式选择，常规 Full 和远端 v1 分支都不依赖这个本地提交。
+本地 MyAgentSearch 分支 `feat/tradingagents-announcement-export` 提供 `agent-reach announcement-export`。本次配对的生产者提交是 `222239c22e964170abc2f68e9db75a7416a329f4`。消费者单独固定了已审查适配模块的 LF 归一化 SHA-256。单凭文件中的版本字段或摘要不能鉴别程序身份；下方联测先核对两个工作树干净且 HEAD 与指定提交相符。v1 继续使用自己的固定版本。v2 需要显式选择，常规 Full 和远端 v1 分支都不依赖这个本地提交。
 
 生产者目前只实现上交所公告目录的**合成传输边界**。没有注册线上接口。每次调用分配一个新的尝试 ID，成功时先写定位文件，接着原子发布本次终态；空成功、超时、没有适配器、额度用尽和无效响应可以区分。定位文件列出目录行中的标的、原始发布者、公告 ID、版本、原始 URL 和精确发布时间，通过摘要关联本次源响应。读取者只接受本次标准输出中返回的 `<attempt>.<sha256>` 票据；生产者退出码 2 表示没有可交接的新票据。具体命令和预算见生产者分支的 `docs/announcement-export.md`。
 
-在原入口同时传 `-SupplementEvidence -SupplementTicket <票据> -SupplementOriginalsSha256 <独立审核包摘要>`。v2 审核包使用 `personal-reviewed-originals.v2`，除 v1 的标的、会话和原文映射外还必须有本次 `attempt`。每条原文要有独立核实的 `version`。双方基于协议标签、证券、原作者、官方文档 ID、官方版本和原始 URL 重算同一个候选 ID；两份公告互换会被排除。消费者还检查目录和审核记录的发布时间，并沿用 v1 正文、可得时间、观察时间和转载核验。一次尝试只能绑定一个 Full run；失败保留其原因和摘要，不转用旧票据或 v1 清单。所有 v2 附录注明断网实验。
+在原入口同时传 `-SupplementEvidence -SupplementTicket <票据> -SupplementOriginalsSha256 <独立审核包摘要>`。v2 审核包使用 `personal-reviewed-originals.v2`，除 v1 的标的、会话和原文映射外还必须有本次 `attempt`。每条原文要有独立核实的 `version`。双方基于协议标签、证券、原作者、官方文档 ID、官方版本和原始 URL 重算同一个候选 ID；两份公告互换会被排除。消费者还检查目录和审核记录的发布时间，并沿用 v1 正文、可得时间、观察时间和转载核验。一次尝试只能绑定一个 Full run；失败保留其原因和摘要，不转用旧票据或 v1 清单。所有 v2 附录注明断网实验。附录用 `selected_attempt` 和 `selected_result_sha256` 保留调用者选择的票据；定位文件损坏等已知问题另有固定原因码。POSIX 在占用票据后同步占用文件的目录和父目录。Windows 已验证进程间的独占创建和重读，突然断电后的持久性尚未实测。
 
 以下命令只执行双仓断网联测。先进入交付的 TradingAgents 功能 worktree，把 `$expectedConsumer` 设为交付回执中的完整消费者提交号。
 

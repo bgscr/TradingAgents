@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from scripts.personal_announcement_attempt import PRODUCER_COMMIT, SOURCE_SHA256, read_attempt
+from scripts.personal_announcement_attempt import (
+    PRODUCER_COMMIT,
+    SOURCE_SHA256,
+    read_attempt,
+    verified_original,
+)
 from scripts.personal_supplement import DiscoveryRequest
 from tests.test_personal_supplement_cli import windows_full_launcher  # noqa: F401 (fixture)
 
@@ -165,7 +170,8 @@ def test_paired_windows_cli(exporter, windows_full_launcher):  # noqa: F811
     def valid(project):
         a, b = catalog_row("notice-a"), catalog_row("notice-b")
         stale = {**catalog_row("notice-c"), "published_at": "2024-02-21T23:59:59+08:00"}
-        ticket, result, _ = exporter(project, [a, b, a, stale])
+        other_stock = {**catalog_row("notice-d"), "ticker": "600000.SH"}
+        ticket, result, _ = exporter(project, [a, b, a, stale, other_stock])
         assert sorted(result["candidates"]) == sorted([IDS["notice-a"], IDS["notice-b"]])
         records = {IDS[k]: reviewed_original(k) for k in ("notice-a", "notice-b")}
         return full_args(project, ticket, records)
@@ -222,6 +228,24 @@ def test_paired_windows_cli(exporter, windows_full_launcher):  # noqa: F811
         )
         assert appendix["status"] == status and appendix["candidate_count"] == 0
         assert appendix["documents"] == [] and appendix["producer_status"] == status
+
+    def damaged(project):
+        ticket, _, path = exporter(project, [catalog_row("notice-a")])
+        (path.parent / "locators.json").write_bytes(b"{}")
+        return full_args(project, ticket, {IDS["notice-a"]: reviewed_original("notice-a")})
+
+    damaged_appendix = launch("-SupplementEvidence", prepare=damaged)
+    assert damaged_appendix["status"] == "unverifiable" and damaged_appendix["documents"] == []
+    assert damaged_appendix["reason"] == "locator_digest"
+    assert len(damaged_appendix["selected_attempt"]) == 32
+    assert len(damaged_appendix["selected_result_sha256"]) == 64
+
+
+@pytest.mark.parametrize("version", ["UNKNOWN", "latest", "NuLl", "HEAD"])
+def test_review_rejects_unversioned_or_mutable_references(version):
+    # Validate the version before relying on any other fields, dates or claimed identifier.
+    with pytest.raises(ValueError, match="^document_version$"):
+        verified_original(IDS["notice-a"], {"version": version}, "600895.SH", None, None)
 
 
 def test_ticket_and_locator_integrity(exporter, tmp_path):

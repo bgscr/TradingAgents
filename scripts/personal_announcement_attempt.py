@@ -1,6 +1,7 @@
 """Read a single, explicitly selected offline announcement discovery attempt."""
 
 import json
+import os
 import re
 
 from scripts.personal_evidence import (
@@ -18,10 +19,19 @@ from tradingagents.report_storage import ReportStore
 
 # Reviewed together on the local producer branch. The source fingerprint is part of the
 # interchange format, not a signature or proof of which executable issued a file.
-PRODUCER_COMMIT = "d86d4bd3c468b6bcf09940dc41f610baefd38028"
-SOURCE_SHA256 = "7629ee25044ba1a1955a5adb19f9d625b42c395a2b3d3cebad21d764dcb99a6e"
+PRODUCER_COMMIT = "222239c22e964170abc2f68e9db75a7416a329f4"
+SOURCE_SHA256 = "1f25d3a2d83b04e467ba875c040e7c68eab81932adca45588887ca9a34d5dd78"
 TICKET = re.compile(r"([0-9a-f]{32})\.([0-9a-f]{64})")
 TERMINALS = {"ok", "timeout", "unavailable", "invalid_response", "budget_exhausted"}
+NON_VERSIONS = {
+    "current", "head", "latest", "n-a", "na", "none", "null",
+    "unavailable", "undefined", "unknown", "unspecified", "unversioned",
+}
+REJECTION_CODES = {
+    "attempt_ticket", "attempt_digest", "attempt_scope", "attempt_candidates", "attempt_used",
+    "failed_locators", "locator_digest", "locator_scope", "locator_identity", "locator_time",
+    "packet_digest", "original_binding", "imprecise_time", "security",
+}
 KEYS = {
     "contract",
     "attempt",
@@ -36,6 +46,10 @@ KEYS = {
     "external_requests",
     "locators_sha256",
 }
+
+
+def valid_version(value):
+    return isinstance(value, str) and TOKEN.fullmatch(value) and value.casefold() not in NON_VERSIONS
 
 
 def candidate_id(ticker, record):
@@ -87,7 +101,7 @@ def checked_locators(store, result, request):
             and symbol(item["ticker"]) == request.ticker
             and item["publisher"] in ("issuer:" + request.ticker, "sse")
             and TOKEN.fullmatch(item["document_id"])
-            and TOKEN.fullmatch(item["version"])
+            and valid_version(item["version"])
             and len(item["url"]) <= 512
             and item["url"].startswith("https://www.sse.com.cn/disclosure/")
             and SOURCE.fullmatch(item["url"])
@@ -153,14 +167,15 @@ def read_attempt(root, request, ticket):
                     raise ValueError("attempt_used") from None
         elif recorded != owner:
             raise ValueError("attempt_used")
+        if os.name == "posix":
+            # Retain ReportStore's pinned descriptors, also on an idempotent retry.
+            os.fsync(store.directory(".supplement-claims", create=False))
+            os.fsync(store.directory())
     return result, times, response_sha256
 
 
 def verified_original(identifier, original, ticker, bounds, catalog_publication):
-    if not isinstance(original, dict) or not isinstance(original.get("version"), str):
-        raise InvalidEvidence("document_version")
-    version = original["version"]
-    if not TOKEN.fullmatch(version):
+    if not isinstance(original, dict) or not valid_version(original.get("version")):
         raise InvalidEvidence("document_version")
     document = verify({k: v for k, v in original.items() if k != "version"}, ticker, bounds)
     if document["kind"] != "announcement" or not document["url"].startswith(
@@ -171,4 +186,4 @@ def verified_original(identifier, original, ticker, bounds, catalog_publication)
         raise InvalidEvidence("candidate_original_mismatch")
     if timestamp(document["published_at"]) != catalog_publication:
         raise InvalidEvidence("catalog_publication_mismatch")
-    return {**document, "candidate_id": identifier, "version": version}
+    return {**document, "candidate_id": identifier, "version": original["version"]}

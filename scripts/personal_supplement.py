@@ -338,8 +338,15 @@ def attach(
                 result = {"status": "disconnected"}
             except FileNotFoundError:
                 result = {"status": "unavailable"}
-            except (ValueError, TypeError, OSError, RecursionError):
+            except (ValueError, TypeError, OSError, RecursionError) as exc:
                 result = {"status": "unverifiable"}
+                if (
+                    ticket
+                    and len(exc.args) == 1
+                    and isinstance(exc.args[0], str)
+                    and exc.args[0] in announcement.REJECTION_CODES
+                ):
+                    result["reason"] = exc.args[0]
         appendix = {
             "contract": "supplement-evidence.v1",
             "core": core,
@@ -361,6 +368,9 @@ def attach(
             "rejected": [],
             **result,
         }
+        if ticket and (selected := announcement.TICKET.fullmatch(ticket)):
+            # Preserve which inputs the caller selected, even when their contents fail verification.
+            appendix["selected_attempt"], appendix["selected_result_sha256"] = selected.groups()
         check_time()
         return publish(folder, receipt, appendix, check_time)
     except TimeoutError:
