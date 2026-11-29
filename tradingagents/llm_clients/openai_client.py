@@ -621,6 +621,14 @@ class DeepSeekChatOpenAI(NormalizedChatOpenAI):
             limit = coerce_output_token_limit(self.max_tokens)
             # LangChain emits OpenAI's new name; DeepSeek documents max_tokens.
             value = payload.pop("max_completion_tokens", payload.get("max_tokens"))
+            budget = active_budget()
+            if budget is not None and budget.personal_role_limits and budget.max_output_tokens is not None:
+                limit = min(limit, budget.model_output_limit(self.model_name))
+                # Narrow the inherited session default. Validate all explicit overrides below.
+                if type(value) is int and value == self.max_tokens and kwargs.keys().isdisjoint(
+                    ("max_tokens", "max_completion_tokens")
+                ):
+                    value = limit
             extra = payload.get("extra_body") or {}
             if (type(value) is not int or not 1 <= value <= limit
                     or any(key in extra for key in ("max_tokens", "max_completion_tokens"))):

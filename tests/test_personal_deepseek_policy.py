@@ -573,6 +573,12 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                 isinstance(msg.get("content"), str) and msg["content"].startswith("You are a Bull Analyst ")
                 for msg in body["messages"]
             ),
+            "long_argument": next((
+                role for role, prefix in (
+                    ("bear", "You are a Bear Analyst "), ("conservative", "As the Conservative Risk Analyst,"),
+                    ("neutral", "As the Neutral Risk Analyst,"),
+                ) if body["messages"][0]["content"].startswith(prefix)
+            ), None),
             "neutral_request": any(
                 isinstance(msg.get("content"), str) and msg["content"].startswith("As the Neutral Risk Analyst,")
                 for msg in body["messages"]
@@ -638,7 +644,9 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
 def assert_wire_policy(requests, *, full, quick, effort, limit):
     assert requests
     assert all(
-        request["max_tokens"] == limit
+        request["max_tokens"] == min(limit or 8192, (
+            8192 if full and quick == "deepseek-v4-flash" and request["long_argument"] else 4096
+        ))
         and not request["alternate_cap"]
         and not request["unmerged_extra_body"]
         for request in requests
@@ -811,6 +819,11 @@ def assert_personal_financial_outcome(receipt, run_dir, scenario):
     "scenario,full,quick,effort,limit",
     [
         ("success", True, "deepseek-v4-flash", None, 4096),
+        ("synthesis_low_risk", True, "deepseek-v4-flash", None, None),
+        ("synthesis_low_risk", True, "deepseek-v4-flash", None, 6144),
+        ("synthesis_low_risk", True, "deepseek-v4-flash", None, 12288),
+        ("success", False, "deepseek-v4-flash", None, 12288),
+        ("success", True, "deepseek-flash", "high", 12288),
         ("success", True, "deepseek-flash", "high", 2048),
         ("success", False, "deepseek-v4-flash", None, 4096),
         ("length_tools", True, "deepseek-v4-flash", None, 4096),
@@ -883,6 +896,8 @@ def test_personal_entry_deepseek_wire(
         assert "bear_response_diagnostics" not in receipt
         assert "risk_response_diagnostics" not in receipt
     assert_wire_policy(requests, full=full, quick=quick, effort=effort, limit=limit)
+    if scenario == "synthesis_low_risk":
+        assert sorted(r["long_argument"] for r in requests if r["long_argument"]) == ["bear", "conservative", "neutral"]
     order = Counter((row["analyst"], row["phase"]) for row in requests)
     assert order["market", "tools"] == (3 if scenario == "fundamentals_metadata" else 2 if not full else 1)
     assert order["news", "finalizer"] == {
@@ -1272,7 +1287,7 @@ def test_personal_synthesis_requires_role_argument(case, tmp_path, monkeypatch, 
     if case in {"neutral_chinese", "neutral_empty_length"}:
         neutral, = [row for row in requests if row["neutral_request"]]
         assert neutral["model"] == "deepseek-v4-flash" and neutral["thinking"] == {"type": "disabled"}
-        assert not neutral["has_reasoning_effort"] and neutral["max_tokens"] == 4096 and neutral["sdk_retry"] == "0"
+        assert not neutral["has_reasoning_effort"] and neutral["max_tokens"] == 8192 and neutral["sdk_retry"] == "0"
         if case == "neutral_empty_length":
             assert receipt["risk_response_diagnostics"]["roles"]["neutral"] == {
                 "content_presence": "empty", "finish_reason": "length", "completion_tokens": 4096, "reasoning_tokens": 4096,

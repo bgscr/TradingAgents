@@ -34,6 +34,10 @@ def _valid_timeout(value) -> bool:
         return False
 
 
+PERSONAL_STANDARD_OUTPUT_TOKENS = 4096
+PERSONAL_LONG_ARGUMENT_OUTPUT_TOKENS = 8192
+
+
 def coerce_output_token_limit(value):
     """Explicit DeepSeek Chat Completions completion cap, never an invoice cap."""
     if value is None:
@@ -57,7 +61,7 @@ class AnalysisBudget:
     def __init__(self, max_calls: int, timeout_seconds: float, *, clock=time.monotonic,
                  disable_alpha_vantage: bool = False, allowed_data_vendors=None,
                  checkpoint_required: bool = False, wall_clock=time.time,
-                  max_output_tokens=None, skip_optional_fundamentals=False,
+                  max_output_tokens=None, personal_role_limits=False, skip_optional_fundamentals=False,
                   session_deadline_epoch=None, session_monotonic_deadline=None):
         if type(max_calls) is not int or max_calls < 1:
             raise ValueError("analysis_max_calls must be a positive integer")
@@ -65,6 +69,7 @@ class AnalysisBudget:
             raise ValueError("analysis_timeout_seconds must be positive and finite")
         self.max_calls = max_calls
         self.max_output_tokens = coerce_output_token_limit(max_output_tokens)
+        self.personal_role_limits = personal_role_limits
         if type(skip_optional_fundamentals) is not bool:
             raise ValueError("analysis_skip_optional_fundamentals must be boolean")
         self.skip_optional_fundamentals = skip_optional_fundamentals
@@ -119,6 +124,19 @@ class AnalysisBudget:
         finally:
             self._journal = None
             self._checkpoint_finished = True
+
+    def model_output_limit(self, model):
+        """Resolve the current role ceiling both at serialization and before a physical send."""
+        if not self.personal_role_limits or self.max_output_tokens is None:
+            return self.max_output_tokens
+        from langchain_core.runnables.config import ensure_config
+
+        node = ensure_config()["metadata"].get("langgraph_node")
+        long_argument = model == "deepseek-v4-flash" and node in (
+            "Bear Researcher", "Conservative Analyst", "Neutral Analyst",
+        )
+        ceiling = PERSONAL_LONG_ARGUMENT_OUTPUT_TOKENS if long_argument else PERSONAL_STANDARD_OUTPUT_TOKENS
+        return min(ceiling, self.max_output_tokens)
 
     def bind_checkpoint(self, connection, connection_lock, thread, binding, *, has_checkpoint):
         """Bind a durable admission ledger before any provider/model work.
@@ -640,7 +658,7 @@ def _transport_guards():
             try:
                 body = json.loads(request.content)
                 value = body.get("max_tokens")
-                valid = (type(value) is int and 1 <= value <= _ACTIVE.max_output_tokens
+                valid = (type(value) is int and 1 <= value <= _ACTIVE.model_output_limit(body.get("model"))
                          and "max_completion_tokens" not in body)
             except (ValueError, TypeError, AttributeError):
                 valid = False
@@ -983,6 +1001,7 @@ def analysis_budget_scope(config: dict):
                                 allowed_data_vendors=config.get("analysis_allowed_data_vendors"),
                                 checkpoint_required=config.get("checkpoint_enabled", False),
                                 max_output_tokens=config.get("llm_max_output_tokens"),
+                                personal_role_limits=config.get("personal_flash_role_limits") is True,
                                 skip_optional_fundamentals=config.get("analysis_skip_optional_fundamentals", False),
                                 session_deadline_epoch=config.get("analysis_session_deadline_epoch"),
                                 session_monotonic_deadline=config.get("analysis_session_monotonic_deadline"))

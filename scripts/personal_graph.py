@@ -122,7 +122,12 @@ def check_account(config):
 
 def configured(config, ticker):
     """Validate a warm local research configuration before constructing any client."""
-    from tradingagents.analysis_budget import coerce_output_token_limit, validate_budget_config
+    from tradingagents.analysis_budget import (
+        PERSONAL_LONG_ARGUMENT_OUTPUT_TOKENS,
+        PERSONAL_STANDARD_OUTPUT_TOKENS,
+        coerce_output_token_limit,
+        validate_budget_config,
+    )
     from tradingagents.budget_preflight import apply_mainland_budget_sources
 
     if config.get("llm_provider") != "deepseek" or config.get("backend_url") not in {
@@ -156,8 +161,11 @@ def configured(config, ticker):
     seconds = config.get("analysis_timeout_seconds", 1200)
     if type(calls) is not int or calls <= 0 or type(seconds) is not int or seconds <= 0:
         raise ValueError("invalid_session_limits")
+    role_limits = config.get("personal_mode") == "full" and config.get("quick_think_llm") == "deepseek-v4-flash"
+    session_ceiling = PERSONAL_LONG_ARGUMENT_OUTPUT_TOKENS if role_limits else PERSONAL_STANDARD_OUTPUT_TOKENS
     config = dict(
         config,
+        personal_flash_role_limits=role_limits,
         personal_public_news_allowed=(
             config.get("personal_public_news_allowed") is not False
             and (enabled is None or "akshare" in enabled)
@@ -174,7 +182,7 @@ def configured(config, ticker):
         llm_max_retries=0,
         china_a_enhancement_preset="basic",
         llm_max_output_tokens=min(
-            4096, coerce_output_token_limit(config.get("llm_max_output_tokens")) or 4096
+            session_ceiling, coerce_output_token_limit(config.get("llm_max_output_tokens")) or session_ceiling
         ),
         backend_url="https://api.deepseek.com/v1",
         max_debate_rounds=1,

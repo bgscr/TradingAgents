@@ -147,6 +147,48 @@ def test_actual_final_body_is_checked_before_sync_send(monkeypatch, body):
     assert not bodies
 
 
+@pytest.mark.parametrize("node,model,value", [
+    ("Trader", "deepseek-v4-flash", 4097),
+    (None, "deepseek-v4-flash", 8192),
+    ("Bear Researcher", "deepseek-v4-pro", 8192),
+    ("Neutral Analyst", "deepseek-v4-flash", 8193),
+])
+def test_personal_role_cap_rejects_final_body_before_admission(monkeypatch, node, model, value):
+    from langchain_core.runnables import RunnableLambda
+
+    bodies = fake_model_wire(monkeypatch)
+    settings = config(llm_max_output_tokens=8192, personal_flash_role_limits=True)
+    for module in httpx_families():
+        with module.Client(trust_env=False) as client:
+            client._tradingagents_budget_provider = "deepseek"
+            send = RunnableLambda(lambda body, http=client: http.post("https://api.deepseek.com/chat/completions", json=body))
+            with pytest.raises(AnalysisBudgetStopped, match="model_output_limit_unbound"):
+                with analysis_budget_scope(settings) as budget:
+                    send.invoke({"model": model, "max_tokens": value}, config={"metadata": {"langgraph_node": node}})
+            assert budget.receipt()["model_attempts"] == 0
+    assert not bodies
+
+
+def test_personal_role_preserves_smaller_per_call_cap(monkeypatch):
+    import httpx
+
+    from tradingagents.llm_clients.openai_client import DeepSeekChatOpenAI
+
+    bodies = fake_model_wire(monkeypatch)
+    with httpx.Client(trust_env=False) as client:
+        client._tradingagents_budget_provider = "deepseek"
+        model = DeepSeekChatOpenAI(
+            model="deepseek-v4-flash", max_tokens=8192, max_retries=0,
+            api_key="synthetic", base_url="https://api.deepseek.com", http_client=client,
+        )
+        with analysis_budget_scope(config(llm_max_output_tokens=8192, personal_flash_role_limits=True)) as budget:
+            with pytest.raises(ValueError, match="output limit cannot be overridden"):
+                model.invoke("Synthetic only", config={"metadata": {"langgraph_node": "Trader"}}, max_tokens=8192)
+            model.invoke("Synthetic only", config={"metadata": {"langgraph_node": "Bear Researcher"}}, max_tokens=128)
+        assert [b["max_tokens"] for b in bodies] == [128]
+        assert budget.receipt()["model_attempts"] == 1
+
+
 def test_actual_async_send_cap_and_override(monkeypatch):
     import sniffio
 
