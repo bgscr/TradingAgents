@@ -1,0 +1,60 @@
+# Personal Full 补充证据附录
+
+Personal Full 成功发布核心报告并写完最终用量后，可以从同一条 PowerShell 命令附加正文证据。默认关闭。Tushare 主数据、原新闻索引、规则评级和数据验收全部由原流程决定。附录中的字符串只供人阅读，既不会进入模型，也不会触发工具。需求见 [RFC #16](https://github.com/bgscr/TradingAgents/issues/16) 和 [实施跟踪 #21](https://github.com/bgscr/TradingAgents/issues/21)。
+
+## 使用
+
+给原有的 `start_personal_research.ps1 -Ticker 600895.SH -Run` 增加 `-SupplementEvidence` 即可选择附录。原命令仍是普通 Full，可能使用付费账户。验证本功能请使用下方的离线测试。Basic、CheckOnly、SkipNews、主门禁失败，以及缺少最终回执的运行都不进入补证。PreparedData 仅接受显式的补证回放。
+
+当前 MyAgentSearch 固定版本为 `bd64360044bdbca6f2a16c2aa30c71ba810a7ef4`。该版 MCP 暴露 `get_status`，没有生成 A 股公告候选文件的命令。TradingAgents 实现了只读文件接口，可以消费单独交付的候选清单。仓库没有安装或启动 MyAgentSearch，也没有启用在线搜索。生产者的安装、真实候选命中率及线上导出仍待上游验证。[固定版本的 MCP 实现](https://github.com/bgscr/MyAgentSearch/blob/bd64360044bdbca6f2a16c2aa30c71ba810a7ef4/agent_reach/integrations/mcp_server.py)
+
+### 候选文件和独立审核的原文
+
+下列路径均相对于本地 `reports/personal/`。材料只保存在本机。文件交换的两个输入由不同角色提供。
+
+1. 候选发现器仅交付 `.myagentsearch/<证券>/<会话>/candidates.json`。目录使用 `600895.SH` 格式。v1 内容示例如下。起止时刻必须与所选会话精确匹配。候选编号只用于查表，不作为路径、网址或命令使用。
+
+   ```json
+   {"contract":"myagentsearch-candidates.v1","revision":"bd64360044bdbca6f2a16c2aa30c71ba810a7ef4","ticker":"600895.SH","session":"2026-11-27","start":"2026-11-20T00:00:00+08:00","cutoff":"2026-11-27T15:00:00+08:00","candidates":["doc-1"]}
+   ```
+
+2. 审核者独立核对原始发布链、正文版本和观察记录，按 UTF-8 JSON 字节计算 SHA-256，交付 `.supplement-originals/<SHA256>.json`。在同一条命令传 `-SupplementOriginalsSha256 <SHA256>`。包的字段为 `contract`（`personal-reviewed-originals.v1`）、`ticker`、`session` 和按候选编号索引的 `originals`。不要从候选文件取得这个审核摘要。没有对应审核记录的候选不进入正文。
+3. 每条原文记录包括 `ticker`、`kind`（`announcement` 或 `article_body`）、`publisher`、`document_id`、`url`、`published_at`、`available_at`、`retrieved_at`、`body`、`body_sha256` 和可空的 `comparison`。三个时间分别是该版本发布时间、可得时间和实际观察时间，均须包含秒和明确时区。三者须按顺序位于选定会话前七天零点至收盘 15:00 的闭区间。缺精确时间、事后才观察到的版本均被排除。正文必须有与当前标的一致的“证券代码”或“股票代码”标识。正文 SHA-256 针对原样 UTF-8 正文，核验后最多展示 240 字摘录。完整离线样本由 Windows 测试中的 `original()` 生成。
+4. 发布主体是审核者认定的原作者。发行人使用 `issuer:600895.SH` 格式，交易所自身的文件使用 `sse` 或 `szse`。转载保留原发布主体和原始文档 ID。链接仅限对应交易所的 `www.sse.com.cn/disclosure/`、`www.szse.cn/disclosure/` 或披露平台 `static.cninfo.com.cn/finalpage/` 下的普通文件路径。接收端不访问链接，也不接受跳转、查询参数、端口、用户信息或任意主机。
+5. 相同原发布者与文档 ID、相同正文哈希或相同 URL 会合并，包括通过第三份材料关联起来的转载。跨组且原发布者独立的材料才可记为独立一致。首版可机械对比的口径是同一证券、会话和已审核事件的会议日期。传 `{"event":"agm-2026","metric":"meeting_date","value":"2026-12-07"}` 时正文须有与事件年份、日期对应的唯一“2026年年度股东大会会议日期：2026-12-07”表述。其他正文可使用 `null`。相反的日期在附录中并列保留来源和摘要。同一发布链的分歧也保留并标明其独立性。
+
+审核包的外部摘要固定了所选字节。来源和历史观察时间依赖审核者的独立原始记录，不能凭散列或搜索摘要产生。候选版本字段用于选择适配协议，不是软件签名。用于合成回放时，把候选与已审核记录放在同一份 `myagentsearch-replay.v1` 包中，用 `-SupplementReplaySha256 <SHA256>` 选择 `.supplement-replay/<SHA256>.json`，回执注明 `reviewed_replay`。线上文件交换模式为 `candidate_file`。
+
+## 交付与预算
+
+正常发布会在原运行目录写入 `appendices/supplement-evidence-v1/appendix.txt` 和 `evidence.json`。最终回执只增加 `supplement_evidence`，包含状态、两个相对路径与 JSON 摘要。JSON 的 `files` 同时绑定可读附录的精确字节。JSON 记录 Personal run、图 run、原核心报告字节、导出清单和决策审计的摘要。相同输入重复发布复用已有附录，冲突的重放不能覆盖已有文件。
+
+每次至多读取一份 8 KiB 候选文件和一份 256 KiB 审核包，最多 12 条候选；回放只读取一份 256 KiB 包。两种模式的网络请求上限均为零，不读取 Cookie，不向子进程传递凭据。总尝试额度已满、剩余时间不足、权限失败、断连、超时、包无法核验分别降级；核心报告和原退出码继续可用。补证设置 4 秒的本地工作时限，服从更早的 Full 截止点并在 Full 总截止前预留 1 秒；在补证时限内另为发布保留 1 秒。如果进入附录时总时限已不足，标准输出返回超时，磁盘保留已完成的核心回执。时间检查在有界操作之间进行，PowerShell 的原总时限仍然生效。
+
+## 在 Windows 离线复跑
+
+在功能 worktree 的 PowerShell 7 中，使用已安装项目依赖的 Python。以下测试只产生新的临时合成工作目录。PowerShell 入口测试使用临时虚拟环境中的测试传输，替换金融与模型远程调用并拦截网络。
+
+```powershell
+$python = 'C:\prj\TradingAgents\.venv\Scripts\python.exe'
+$env:PYTHON_DOTENV_DISABLED = '1'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = '1'
+$env:TUSHARE_TOKEN = 'synthetic-example'
+$env:DEEPSEEK_API_KEY = 'synthetic-example'
+# 为旧式 Win32 路径上限留出空间。每次使用全新、私有的 pytest 临时目录。
+$testTemp = Join-Path $env:USERPROFILE ('.ta' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+if (Test-Path -LiteralPath $testTemp) { throw 'Expected a new test directory' }
+& $python -B -m pytest -q -p no:cacheprovider --basetemp $testTemp tests/test_personal_supplement_cli.py tests/test_personal_candidate_exchange.py tests/test_personal_appendix_pilot.py
+```
+
+### 本机验证结果
+
+2026-11-29 在 DESKTOP-IC6D8A3 使用 PowerShell 7.6.9 和 Python 3.14.10。上面的三个测试文件在最终源码上分两组运行，合计 **44 passed**。
+
+| 范围 | 结果 | 实际检查 |
+| --- | --- | --- |
+| `test_personal_supplement_cli.py` | 1 passed，154.24 秒 | 原版 PowerShell 与 Python 入口。CheckOnly、默认关闭、候选文件正例、回放错标的与超窗、转载合并、独立来源冲突、发现超时、SkipNews 和 Basic。逐次核对补证前后的核心文件摘要、评级、全部原回执字段及退出码。 |
+| `test_personal_candidate_exchange.py` 和 `test_personal_appendix_pilot.py` | 43 passed，27.10 秒 | 独立审核摘要、拒绝原因、预算和时间边界、原文与可读附录摘要、发布中断恢复和既有合成合同。 |
+
+本机未开启 Win32 长路径。长临时路径曾在核心决策审计创建 268 字符临时文件时失败；Windows 系统临时目录也无法通过 ReportStore 的原生目录句柄检查。以上结果使用新建的短名用户私有测试目录，沿用原来的路径和权限检查。改动涉及的 Python 文件均通过 Ruff；全库 Ruff 在其他文件报告 570 项。没有运行付费 Full、在线搜索或全库 pytest。

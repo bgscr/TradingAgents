@@ -4,6 +4,9 @@ param(
     [switch] $PreparedData,
     [switch] $Basic,
     [switch] $SkipNews,
+    [switch] $SupplementEvidence,
+    [ValidatePattern('^[0-9a-f]{64}$')] [string] $SupplementReplaySha256,
+    [ValidatePattern('^[0-9a-f]{64}$')] [string] $SupplementOriginalsSha256,
     [switch] $SkipMargin,
     [switch] $SkipRatio,
     [switch] $FetchEastmoneyRatio,
@@ -49,6 +52,13 @@ Assert-LocalPath $entry
 $selection = @()
 if ($PreparedData) { $selection += '--prepared-data' }
 if ($Basic) { $selection += '--basic' }
+if ($SupplementEvidence) { $selection += '--supplement-evidence' }
+if ($PSBoundParameters.ContainsKey('SupplementReplaySha256')) {
+    $selection += @('--supplement-replay-sha256', $SupplementReplaySha256)
+}
+if ($PSBoundParameters.ContainsKey('SupplementOriginalsSha256')) {
+    $selection += @('--supplement-originals-sha256', $SupplementOriginalsSha256)
+}
 if ($SkipNews) { $selection += '--skip-news' }
 if ($SkipMargin) { $selection += '--skip-margin' }
 if ($SkipRatio) { $selection += '--skip-ratio' }

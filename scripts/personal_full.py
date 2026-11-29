@@ -230,6 +230,13 @@ def main(argv=None):
         help="Use explicitly configured pre-existing research data",
     )
     parser.add_argument("--basic", action="store_true")
+    parser.add_argument("--supplement-evidence", action="store_true",
+                        help="Attach separately verified public evidence after a completed Full run")
+    supplement_input = parser.add_mutually_exclusive_group()
+    supplement_input.add_argument("--supplement-originals-sha256",
+                                  help="SHA-256 of the independently reviewed originals for candidate discovery")
+    supplement_input.add_argument("--supplement-replay-sha256",
+                        help="Replay the reviewed local supplement packet with this SHA-256")
     parser.add_argument("--skip-news", action="store_true")
     parser.add_argument("--skip-margin", action="store_true")
     parser.add_argument("--skip-ratio", action="store_true")
@@ -240,6 +247,11 @@ def main(argv=None):
         help="Locally declared account points for the optional moneyflow_dc lookup",
     )
     args = parser.parse_args(argv)
+    selection_digest = args.supplement_replay_sha256 or args.supplement_originals_sha256
+    if selection_digest is not None and not (
+        args.supplement_evidence and re.fullmatch("[0-9a-f]{64}", selection_digest)
+    ):
+        parser.error("a supplement packet requires --supplement-evidence and a lowercase SHA-256")
     if args.fetch_eastmoney_ratio and (args.basic or args.skip_ratio or args.prepared_data):
         parser.error("--fetch-eastmoney-ratio requires personal Full with the ratio selected")
     from scripts import personal_graph, personal_observations
@@ -408,6 +420,14 @@ def finish(args, result, keys, config, started, session):
         return 0 if result["preflight_ready"] else 2
     from unittest.mock import patch
 
+    supplement_limit = None
+    if (
+        args.supplement_evidence and not args.basic and not args.skip_news
+        and (not args.prepared_data or args.supplement_replay_sha256)
+    ):
+        # The graph subtracts its admitted calls from session.maximum for the final data phase.
+        # Compare the final all-phase receipt to the original total exactly once.
+        supplement_limit = session.maximum if session is not None else config["analysis_max_calls"]
     with patch.dict(os.environ, keys):
         receipt = personal_graph.run(
             config,
@@ -416,6 +436,20 @@ def finish(args, result, keys, config, started, session):
             ROOT / "reports" / "personal",
             started,
             preparation=session,
+        )
+    if (
+        supplement_limit is not None
+        and receipt.get("status") == "completed" and receipt.get("report_written")
+        and receipt.get("usage_final") is True
+    ):
+        from scripts.personal_supplement import attach
+
+        receipt["supplement_evidence"] = attach(
+            ROOT / "reports" / "personal", receipt, args.supplement_replay_sha256,
+            originals_sha256=args.supplement_originals_sha256,
+            maximum=supplement_limit,
+            deadline=started[1] + config["analysis_timeout_seconds"],
+            wall_deadline=started[0] + config["analysis_timeout_seconds"],
         )
     print(json.dumps(receipt, ensure_ascii=False))
     if receipt["status"] != "completed" or not receipt["report_written"]:
