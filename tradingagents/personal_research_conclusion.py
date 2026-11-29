@@ -93,6 +93,48 @@ class PersonalResearchConclusion:
         ) == (state.get("run_id"), state.get("decision_audit_sha256"))
 
 
+# The five debate nodes prepend a display label to the adapter's normalized text.
+# The structured manager/trader renderers also emit directions even when their
+# argument fields are empty. Use a body-only view for admission; keep the full
+# original text (including useful context) when a role is admitted.
+_ROLE_HEADINGS = {name for labels in _ROLE_LABELS.values() for name in labels} | {
+    "Bull Analyst", "Bear Analyst", "Aggressive Analyst", "Conservative Analyst", "Neutral Analyst",
+}
+_DISPLAY_HEADINGS = _ROLE_HEADINGS | {
+    "Recommendation", "Rationale", "Strategic Actions", "Action", "Reasoning",
+    "Entry Price", "Stop Loss", "Position Sizing", "FINAL TRANSACTION PROPOSAL",
+}
+_MARKUP = str.maketrans("", "", "*_`~")
+_DIRECTION_VALUES = frozenset({"buy", "overweight", "hold", "underweight", "sell"})
+_HEADING_NAMES = "|".join(map(re.escape, sorted(_DISPLAY_HEADINGS)))
+_DISPLAY_PREFIX = re.compile(
+    rf"(?:[>#]|(?:[-+]|[0-9]+[.)])\s+|(?P<heading>{_HEADING_NAMES})\s*(?:[:：]|$))\s*", re.I
+)
+
+
+def _has_role_argument(role, text):
+    for line in text.splitlines():
+        # Strip display markup only in this predicate. A sentence is still an
+        # argument when styled as a heading; its original formatting is retained.
+        line = line.translate(_MARKUP).strip().rstrip("#").rstrip()
+        offset = 0
+        while prefix := _DISPLAY_PREFIX.match(line, offset):
+            offset = prefix.end()
+            heading = (prefix["heading"] or "").casefold()
+            if role in {"manager", "trader"} and heading in {"action", "recommendation", "final transaction proposal"}:
+                if line[offset:].casefold() in _DIRECTION_VALUES:
+                    offset = len(line)
+                    break
+            elif role == "trader" and heading in {"entry price", "stop loss", "position sizing"} and re.fullmatch(
+                r"[-+]?(?:[0-9]+(?:\.[0-9]+)?(?:e[-+]?[0-9]+)?|inf|nan)%?", line[offset:], re.I
+            ):
+                offset = len(line)
+                break
+        if any(char.isalnum() for char in line[offset:]):
+            return True
+    return False
+
+
 def _stages(state):
     fields = {
         "bull": ("investment_debate_state", "bull_history", "Bull Analyst:"),
@@ -119,6 +161,8 @@ def _stages(state):
         elif re.fullmatch(r"[^:\n]+(?: Analyst| Researcher):", text):
             # Preserve the existing rejection without attributing an unfamiliar label.
             reason = "invalid_state"
+        elif not _has_role_argument(role, text):
+            reason = "label_only"
         else:
             stages[role] = {"role": role, "text": text}
             continue

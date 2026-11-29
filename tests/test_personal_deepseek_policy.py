@@ -112,7 +112,23 @@ def _fundamental_wire_schema(prompt):
     )
 
 
-def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_trace=None):
+ROLE_ARGUMENT = "息差改善仍需观察贷款质量。"
+ROLE_MESSAGES = {
+    "space": ("bull", " \n\t", None),
+    "repeated_label": ("bull", "Bull Analyst: \nBull Analyst:", None),
+    "heading": ("neutral", "### 中立风险分析师", None),
+    "empty_list": ("bull", [], None),
+    "empty_block": ("bull", [{"type": "text", "text": "  "}], None),
+    "nontext_block": ("aggressive", [{"type": "reasoning", "reasoning": REASONING}], None),
+    "chinese": ("bull", ROLE_ARGUMENT, ROLE_ARGUMENT),
+    "mixed_blocks": ("neutral", [{"type": "reasoning", "reasoning": REASONING},
+                                 {"type": "text", "text": ROLE_ARGUMENT}], ROLE_ARGUMENT),
+    "manager_template": ("manager", {"recommendation": "Buy", "rationale": " ", "strategic_actions": ""}, None),
+    "trader_template": ("trader", {"action": "Hold", "reasoning": " ", "entry_price": 10}, None),
+}
+
+
+def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_trace=None, *, role_case=None):
     """Replace only data and the HTTP send boundary, and retain selected wire fields."""
     from tradingagents.graph import trading_graph
 
@@ -187,6 +203,7 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
             raise OSError("synthetic issuer news transport failure")
 
         monkeypatch.setattr(personal_observations, "get_page", unavailable_page)
+    selected_role, wire_content, expected_text = ROLE_MESSAGES.get(role_case, (None, None, None))
     requests = []
 
     def send(request, family):
@@ -287,7 +304,11 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                 assert "2022-12-31" in next(iter(financial.values()))
                 if scenario in SYNTHESIS_CASES:
                     for role in SYNTHESIS_ROLES - {"bear"}:
-                        assert f"fixture-{role}-perspective" in stages[role]["text"]
+                        if role != selected_role:
+                            assert f"fixture-{role}-perspective" in stages[role]["text"]
+                        elif expected_text is not None:
+                            assert expected_text in stages[role]["text"]
+                            assert REASONING not in stages[role]["text"] and "'type':" not in stages[role]["text"]
                     assert BEAR_CONCERNS.get(scenario, BEAR_CONCERNS["synthesis_low_risk"]) in stages["bear"]["text"]
                 cautious = BEAR_CONCERNS["synthesis_high_risk"] in stages["bear"]["text"]
                 market_id, financial_id = next(iter(market)), next(iter(financial))
@@ -477,11 +498,13 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
             phase = "research_plan"
             finish = tool(
                 "ResearchPlan",
+                wire_content if selected_role == "manager" else
                 {"recommendation": "Buy", "rationale": "fixture-manager-perspective", "strategic_actions": "fixture"},
             )
         elif "TraderProposal" in names:
             phase = "trader"
-            finish = tool("TraderProposal", {"action": "Buy", "reasoning": "fixture-trader-perspective"})
+            finish = tool("TraderProposal", wire_content if selected_role == "trader" else
+                          {"action": "Buy", "reasoning": "fixture-trader-perspective"})
         elif scenario in SYNTHESIS_CASES:
             prompt = body["messages"][0].get("content") or ""
             if "You are a Bear Analyst" in prompt:
@@ -500,6 +523,8 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                             "" if scenario == "synthesis_label_only_roles" and role in LABEL_ONLY_ROLES
                             else f"fixture-{role}-perspective"
                         )
+                        if role == selected_role:
+                            message["content"] = wire_content
                         if role == "bull" and scenario == "synthesis_bull_length":
                             finish, message["content"], completion_tokens, reasoning_tokens = "length", None, 1024, 900
                         break
@@ -1094,6 +1119,71 @@ def assert_personal_market_outcome(receipt, folder, scenario):
     assert "Close on 2024-02-29: 12.00 CNY (qfq)" in report
     assert "50-day SMA on 2024-02-29: 12.00 CNY (qfq)" in report
     assert audit["admission_gate"]["admitted"] is True
+
+
+@pytest.mark.parametrize("case", ROLE_MESSAGES)
+def test_personal_synthesis_requires_role_argument(case, tmp_path, monkeypatch, capsys):
+    from tradingagents import default_config
+
+    role, _, expected = ROLE_MESSAGES[case]
+    monkeypatch.setattr(personal_full, "ROOT", tmp_path)
+    monkeypatch.setattr(default_config, "DEFAULT_CONFIG", dict(default_config.DEFAULT_CONFIG, analysis_max_calls=60))
+    trace = tmp_path / "synthetic-transport.txt"
+    requests = install_personal_deepseek_wire(monkeypatch, trace, "synthesis_low_risk", role_case=case)
+    assert personal_full.main(["--ticker", "600895.SH", "--run", "--tushare-points", "2000"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    folder = tmp_path / "reports/personal" / receipt["run_id"]
+    assert json.loads((folder / "status.json").read_bytes()) == receipt
+    assert receipt["report_written"] and (folder / receipt["report_relative_path"]).is_file()
+    assert receipt["usage_final"] and receipt["admitted_attempts"] == len(trace.read_text().splitlines()) <= 60
+    assert receipt["rating_status"] == "validated_decision"
+    audit = json.loads((folder / "report/decision-audit.json").read_bytes())
+    assert audit["trading_decision"]["rating"] == "Hold"
+    assert sum(row["phase"] == "research_synthesis" for row in requests) == int(expected is not None)
+    if expected is None:
+        assert receipt["research_synthesis_reason"] == "missing_role"
+        assert [issue["role"] for issue in receipt["research_synthesis_role_diagnostics"]] == [role]
+    else:
+        assert receipt["research_synthesis_status"] == "research_conclusion"
+    assert REASONING not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize(("body", "usable"), [
+    ("Bull Analyst: **Bull Analyst:**\n多头研究员：", False),
+    ("Bull Analyst: 多头研究员\n===", False),
+    ("Bull Analyst: *Bull Analyst:*", False),
+    ("Bull Analyst: > ### 多头研究员", False),
+    ("Bull Analyst: - **Bull Analyst:**", False),
+    ("Bull Analyst: ### Bull Analyst ###", False),
+    ("Bull Analyst: > **Rationale:**", False),
+    ("Bull Analyst: 息差收窄将压低盈利。", True),
+    ("Bull Analyst: ### 息差收窄将压低盈利。", True),
+    ("Bull Analyst: 息差收窄将压低盈利。\n===", True),
+    ("Bull Analyst: ### 估值\n\n**息差改善仍需观察贷款质量。**", True),
+    ("Bull Analyst: Bull Analyst: 贷款质量改善。", True),
+])
+def test_rendered_role_headings_preserve_the_original_argument(body, usable):
+    stages, issues = _stages({"investment_debate_state": {"bull_history": body}})
+    if usable:
+        assert stages["bull"]["text"] == body
+    else:
+        assert "bull" not in stages
+        assert (issues[0].role, issues[0].reason) == ("bull", "label_only")
+
+
+@pytest.mark.parametrize(("role", "field", "body", "usable"), [
+    ("manager", "investment_plan", "**Rationale**: *Rationale:*", False),
+    ("trader", "trader_investment_plan", "**Reasoning**: > **Reasoning:**", False),
+    ("trader", "trader_investment_plan", "**Position Sizing**: 5%", False),
+    ("manager", "investment_plan", "**Strategic Actions**: 若息差继续收窄，应降低敞口。", True),
+    ("trader", "trader_investment_plan", "**Reasoning**: ### 息差收窄将压低盈利。", True),
+])
+def test_role_template_echo_requires_a_body(role, field, body, usable):
+    stages, issues = _stages({field: body})
+    if usable:
+        assert stages[role]["text"] == body
+    else:
+        assert (role, "label_only") in [(issue.role, issue.reason) for issue in issues]
 
 
 def test_research_role_diagnostics_distinguish_blank_body_and_state():
