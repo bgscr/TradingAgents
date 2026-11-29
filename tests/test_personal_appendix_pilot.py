@@ -209,3 +209,51 @@ def test_same_personal_entry_seals_before_synthetic_appendix(tmp_path, monkeypat
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result["usage_final"] is True
     assert "synthetic_appendix" in result
+
+
+@pytest.mark.parametrize(
+    ("published", "available", "eligible"),
+    [
+        ("2026-11-05T10:00:00", "2026-11-26T12:00:00", False),
+        ("2026-11-19T23:59:59", "2026-11-26T12:00:00", False),
+        ("2026-11-20T00:00:00", "2026-11-26T12:00:00", True),
+        ("2026-11-26T10:00:00", "2026-11-26T12:00:00", True),
+        ("2026-11-27T15:00:00", "2026-11-27T15:00:00", True),
+        ("2026-11-27T15:00:01", "2026-11-27T15:00:01", False),
+    ],
+    ids=["nov05", "before-start", "at-start", "nov26", "at-close", "after-close"],
+)
+def test_material_publication_window(core, published, available, eligible):
+    receipt_path = core / "status.json"
+    original = receipt_path.read_bytes()
+    receipt_mtime = receipt_path.stat().st_mtime_ns
+    assert json.loads(original)["exchange_session"] == "2026-11-27"
+    core_before = core_bytes(core)
+    binding, article = sample(core)
+    shanghai = ZoneInfo("Asia/Shanghai")
+    article["published_at"] = datetime.fromisoformat(published).replace(tzinfo=shanghai)
+    article["available_at"] = datetime.fromisoformat(available).replace(tzinfo=shanghai)
+
+    if eligible:
+        pilot.publish(core, binding, article)
+        receipt = json.loads(receipt_path.read_bytes())
+        pointer = receipt.pop("synthetic_appendix")
+        assert receipt == json.loads(original)
+        manifest_path = core / pointer["manifest"]
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+        assert pilot.digest(manifest_bytes) == pointer["sha256"]
+        assert manifest["core"] == binding
+        assert manifest["published_at"] == article["published_at"].isoformat()
+        assert manifest["available_at"] == article["available_at"].isoformat()
+        assert manifest["body_sha256"] == article["body_sha256"]
+        assert manifest["files"]["appendix.md"] == pilot.digest(
+            (manifest_path.parent / "appendix.md").read_bytes()
+        )
+    else:
+        with pytest.raises(ValueError, match="^material_time$"):
+            pilot.publish(core, binding, article)
+        assert receipt_path.read_bytes() == original
+        assert receipt_path.stat().st_mtime_ns == receipt_mtime
+        assert not (core / "appendices").exists()
+    assert core_bytes(core) == core_before

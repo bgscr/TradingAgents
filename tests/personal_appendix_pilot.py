@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -78,11 +78,12 @@ def publish(folder, expected_binding, article=None):
         time(15),
         ZoneInfo("Asia/Shanghai"),
     )
+    start = datetime.combine(close.date() - timedelta(days=7), time.min, close.tzinfo)
     published, available = article["published_at"], article["available_at"]
     if not (
         published.utcoffset() is not None
         and available.utcoffset() is not None
-        and published <= available <= close
+        and start <= published <= available <= close
     ):
         raise ValueError("material_time")
     if (
