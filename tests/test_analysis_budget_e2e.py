@@ -25,7 +25,11 @@ import pytest
 from urllib3.response import HTTPResponse
 
 from cli.utils import normalize_ticker_symbol
-from tests.test_analysis_budget import clear_model_client_cache, httpx_families, install_network_denial
+from tests.test_analysis_budget import (
+    clear_model_client_cache,
+    httpx_families,
+    install_network_denial,
+)
 from tests.test_current_tushare_statements import (
     TOOLS,
     request,
@@ -299,7 +303,7 @@ def prepare(tmp_path, monkeypatch, *, enabled=True, cache_only=True, cache_damag
                                         "NO_PROXY": "*", "PYTHON_DOTENV_DISABLED": "1"})
     wire = FakeWire()
     # Cover one schema repair in the unlimited legacy run. The budgeted run
-    # invokes every bound tool and fits exactly 30 physical attempts without it;
+    # invokes every bound tool within the 30-attempt cap without the repair;
     # repair/count exhaustion are separately exercised by budget unit tests.
     wire.repair_finalizer = not enabled
     for module in httpx_families():
@@ -432,7 +436,15 @@ def test_complete_graph_and_rendered_report(tmp_path, monkeypatch, enabled, alph
             assert receipt["data_attempts"] == len(wire.data_calls)
             assert len(receipt["financial_cache_hits"]) == 3
             assert receipt["stop_reason"] is None
-            assert receipt["admitted_attempts"] == (30 if alpha == "configured" else 29)
+            # The Basic graph requests business and summary data, with no fund-flow enhancement.
+            routes = Counter((host, urlsplit(url).path) for host, _, url in wire.data_calls)
+            assert routes["basic.10jqka.com.cn", "/new/601328/operate.html"] == 1
+            assert routes["quotes.sina.cn", "/cn/api/openapi.php/CompanyFinanceService.getFinanceReport2022"] == 1
+            assert routes["push2his.eastmoney.com", "/api/qt/stock/fflow/daykline/get"] == 0
+            alpha_calls = routes["www.alphavantage.co", "/query"]
+            assert alpha_calls == int(alpha == "configured")
+            assert receipt["data_attempts"] == 11 + alpha_calls
+            assert receipt["model_attempts"] == 17
             if alpha != "configured":
                 reason = "not_configured" if alpha == "missing" else "user_disabled"
                 assert [gap for gap in receipt["data_gaps"] if gap["provider"] == "alpha_vantage"] == [
