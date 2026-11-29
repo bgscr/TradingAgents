@@ -1,0 +1,239 @@
+import hashlib
+import json
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+from tradingagents import news_diagnostic as diagnostic
+
+
+SCOPE = {
+    "ticker": "600895.SH",
+    "transport": "direct",
+    "start": "2026-10-05",
+    "end": "2026-10-12",
+}
+
+
+@pytest.fixture
+def bounded_page(monkeypatch):
+    """Replace only the GET and forbid SDK or default network fallback."""
+    attempts = []
+    bodies = []
+
+    def forbidden(*args, **kwargs):
+        attempts.append("unexpected transport")
+        pytest.fail("Unexpected SDK or network transport")
+
+    monkeypatch.setattr(requests.sessions.Session, "request", forbidden)
+    monkeypatch.setattr(diagnostic.akshare_data.ak, "stock_news_em", forbidden)
+
+    def page(visible_symbol, *, dates=("2026-10-10 12:00:00",), metadata=None):
+        def get(url, *, params, headers, allow_redirects, timeout):
+            assert not bodies
+            assert url == "https://search-api-web.eastmoney.com/search/jsonp"
+            query = json.loads(params["param"])
+            assert query["keyword"] == "600895"
+            pagination = query["param"]["cmsArticleWebOld"]
+            assert (pagination["pageIndex"], pagination["pageSize"]) == (1, 10)
+            assert allow_redirects is False and timeout == 15
+            rows = [
+                {
+                    "date": date,
+                    "mediaName": "Synthetic publisher",
+                    "code": f"20261010000{index}",
+                    "title": f"{visible_symbol} synthetic article",
+                    "content": "Synthetic fixture.",
+                }
+                for index, date in enumerate(dates)
+            ]
+            payload = json.dumps({"result": {"cmsArticleWebOld": rows}, **(metadata or {})})
+            body = f"{params['cb']}({payload})".encode("utf-8")
+            bodies.append(body)
+            return SimpleNamespace(status_code=200, content=body, headers={}, close=lambda: None)
+
+        return get
+
+    yield page, bodies
+    assert not attempts
+    assert len(bodies) == 1
+
+
+def test_public_metadata_capture_keeps_production_counts_and_replays(tmp_path, bounded_page):
+    page, bodies = bounded_page
+    dates = ("2026-10-01 12:00:00", "2026-10-10 12:00:00", "invalid-date")
+    capture = diagnostic.capture(tmp_path, get=page("600895", dates=dates, metadata={"hits": 3}), **SCOPE)
+    assert capture["request_count"] == 1
+    assert capture["raw_count"] == 3
+    assert capture["selection"]["excluded_counts"] == {
+        "outside_window": 1, "undated": 1, "malformed": 0, "wrong_stock": 0,
+    }
+    assert capture["selection"]["accepted_count"] == 1
+    assert capture["selection"]["coverage"] == "unknown"
+    assert capture["checks"]["parser"]["reason"] == "associated_in_window_articles"
+    assert capture["checks"]["adapter"]["reason"] == "dataframe_returned"
+    assert capture["checks"]["production"]["reason"] == "artifact_available"
+    assert capture["capture_passed"] is True
+    assert (tmp_path / "public-response.bin").read_bytes() == bodies[0]
+    assert capture["saved_body_sha256"] == hashlib.sha256(bodies[0]).hexdigest()
+    replay = diagnostic.replay(tmp_path, **SCOPE)
+    assert replay["checks"]["replay"]["reason"] == "production_replayed"
+    assert replay["acceptance_passed"] is True
+    assert replay["artifact_sha256"] == capture["artifact_sha256"]
+    assert replay["adapter_frame_sha256"] == capture["adapter_frame_sha256"]
+
+    for change, reason in (
+        ({"ticker": "600919.SH"}, "ticker_mismatch"),
+        ({"transport": "other"}, "request_invalid"),
+        ({"end": "2026-10-04"}, "request_invalid"),
+    ):
+        rejected = diagnostic.replay(tmp_path, **(SCOPE | change))
+        assert rejected["checks"]["replay"]["reason"] == reason, change
+        assert rejected["request_count"] == 0
+        assert rejected["acceptance_passed"] is False
+
+
+def test_bounded_wrong_stock_is_rejected(tmp_path, bounded_page):
+    page, _ = bounded_page
+    capture = diagnostic.capture(tmp_path, get=page("601328"), **SCOPE)
+    assert capture["request_count"] == capture["raw_count"] == 1
+    assert capture["checks"]["http"]["reason"] == "http_200"
+    assert capture["checks"]["retention"]["reason"] == "exact_public_bytes_saved"
+    assert capture["selection"]["excluded_counts"]["wrong_stock"] == 1
+    assert capture["selection"]["accepted_count"] == 0
+    assert capture["checks"]["parser"]["reason"] == "no_usable_articles"
+    assert capture["checks"]["production"]["reason"] == "artifact_unavailable"
+    assert capture["capture_passed"] is False
+
+
+def test_public_schema_rejection_prevents_production_admission(tmp_path, bounded_page):
+    page, _ = bounded_page
+    marker = "SYNTHETIC-DO-NOT-RETAIN"
+    capture = diagnostic.capture(tmp_path, get=page("600895", metadata={"private_token": marker}), **SCOPE)
+    assert capture["checks"]["retention"]["reason"] == "unknown_envelope_fields"
+    assert capture["stage"] == "retention"
+    assert capture["checks"]["parser"]["status"] == "not_started"
+    assert capture["checks"]["production"]["reason"] == "artifact_unavailable"
+    assert not capture.get("artifact_sha256")
+    assert capture["body_saved"] is capture["capture_passed"] is False
+    assert not (tmp_path / "public-response.bin").exists()
+    assert marker not in (tmp_path / "capture.json").read_text(encoding="utf-8")
+
+
+def test_old_status_metadata_is_retained_but_unverified(tmp_path, bounded_page):
+    page, _ = bounded_page
+    dates = ("2026-10-01 12:00:00", "2026-10-10 12:00:00", "invalid-date")
+    capture = diagnostic.capture(
+        tmp_path, get=page("600895", dates=dates, metadata={"code": 0, "hits": 3, "success": True}), **SCOPE
+    )
+    assert capture["checks"]["retention"]["reason"] == "exact_public_bytes_saved"
+    assert capture["checks"]["parser"]["reason"] == "business_status_unverified"
+    assert capture["checks"]["production"]["reason"] == "artifact_unavailable"
+    assert capture["capture_passed"] is False
+
+
+def assert_replay_rejected(result, reason):
+    assert result["checks"]["replay"]["status"] == "failed"
+    assert result["checks"]["replay"]["reason"] == reason
+    assert result["stage"] == "replay"
+    assert result["request_count"] == 0
+    assert result["checks"]["parser"]["status"] == "not_started"
+    assert result["checks"]["production"]["status"] == "not_started"
+    assert "artifact_sha256" not in result
+    assert result["acceptance_passed"] is False
+
+
+def test_replay_missing_body_is_a_reported_failure(tmp_path, bounded_page):
+    page, _ = bounded_page
+    # Preserve the original empty-directory case as well as a receipt with missing bytes.
+    assert_replay_rejected(diagnostic.replay(tmp_path, **SCOPE), "replay_input_error")
+    captured = diagnostic.capture(tmp_path, get=page("600895"), **SCOPE)
+    assert captured["capture_passed"] is True
+    receipt = tmp_path / "capture.json"
+    original_receipt = receipt.read_bytes()
+    (tmp_path / "public-response.bin").rename(tmp_path / "set-aside.bin")
+    assert_replay_rejected(diagnostic.replay(tmp_path, **SCOPE), "replay_input_error")
+    assert receipt.read_bytes() == original_receipt
+
+
+def test_replay_rejects_changed_retained_bytes(tmp_path, bounded_page):
+    page, bodies = bounded_page
+    captured = diagnostic.capture(tmp_path, get=page("600895"), **SCOPE)
+    assert captured["capture_passed"] is True
+    body = tmp_path / "public-response.bin"
+    original = body.read_bytes()
+    assert original == bodies[0]
+    assert hashlib.sha256(original).hexdigest() == captured["saved_body_sha256"] == captured["response_sha256"]
+    receipt = tmp_path / "capture.json"
+    original_receipt = receipt.read_bytes()
+    # A same-length change leaves the JSONP and ticker valid while changing its digest.
+    assert original.count(b"Synthetic fixture.") == 1
+    changed = original.replace(b"Synthetic fixture.", b"Synthetic fixture!")
+    assert len(changed) == len(original)
+    assert hashlib.sha256(changed).hexdigest() != captured["saved_body_sha256"]
+    body.write_bytes(changed)
+    assert_replay_rejected(diagnostic.replay(tmp_path, **SCOPE), "retained_body_digest_mismatch")
+    assert receipt.read_bytes() == original_receipt
+
+
+@pytest.fixture
+def verified_capture(tmp_path, bounded_page):
+    page, _ = bounded_page
+    captured = diagnostic.capture(tmp_path, get=page("600895"), **SCOPE)
+    assert captured["capture_passed"] is True
+    receipt = json.loads((tmp_path / "capture.json").read_bytes())
+    bindings = receipt["source_bindings"]
+    required = {"adapter", "parser", "route", "acquisition", "diagnostics", "tool", "cli"}
+    assert required <= bindings.keys()
+    assert bindings == diagnostic._source_bindings()
+    for key in required:
+        assert len(bindings[key]) == 64
+        assert all(char in "0123456789abcdef" for char in bindings[key])
+    return receipt
+
+
+@pytest.mark.parametrize("field", [
+    "source_bindings", "request_fingerprint", "artifact_sha256", "adapter_frame_sha256", "window",
+])
+def test_replay_rejects_changed_evidence_or_bindings(tmp_path, verified_capture, field):
+    receipt = verified_capture
+    if field == "source_bindings":
+        receipt[field]["parser"] = "0" * 64
+    elif field == "window":
+        receipt[field]["start"] = "2026-10-06"
+    else:
+        receipt[field] = "0" * 64
+    (tmp_path / "capture.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    replay = diagnostic.replay(tmp_path, **SCOPE)
+    assert replay["checks"]["production"]["status"] == "passed"
+    assert replay["source_capture_passed"] is True
+    assert replay[f"same_{field}"] is False
+    assert replay["checks"]["replay"]["reason"] == f"{field}_mismatch"
+    assert replay["acceptance_passed"] is False
+
+
+@pytest.mark.parametrize("change", [
+    "capture_failed", "missing_receipt_check", "invalid_adapter_check", "extra_receipt_metadata",
+])
+def test_replay_requires_successful_source_evidence(tmp_path, verified_capture, change):
+    receipt = verified_capture
+    # Additive receipt metadata cannot replace any of the required stage checks.
+    receipt["synthetic_annotation"] = True
+    receipt["checks"]["parser"]["synthetic_annotation"] = True
+    if change == "capture_failed":
+        receipt["capture_passed"] = False
+    elif change == "missing_receipt_check":
+        del receipt["checks"]["receipt"]
+    elif change == "invalid_adapter_check":
+        receipt["checks"]["adapter"] = "passed"
+    (tmp_path / "capture.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    replay = diagnostic.replay(tmp_path, **SCOPE)
+    passed = change == "extra_receipt_metadata"
+    assert replay["checks"]["production"]["status"] == "passed"
+    assert replay["same_source_bindings"] is True
+    assert replay["source_capture_passed"] is passed
+    assert replay["checks"]["replay"]["reason"] == ("production_replayed" if passed else "source_capture_failed")
+    assert replay["acceptance_passed"] is passed

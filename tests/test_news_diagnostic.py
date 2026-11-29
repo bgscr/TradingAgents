@@ -54,43 +54,6 @@ def synthetic_get(*, extra=None, dates=None, mutate=None, symbol=None):
     return get
 
 
-def test_public_metadata_capture_keeps_production_counts_and_replays(tmp_path):
-    from tradingagents import news_diagnostic as diagnostic
-
-    result = diagnostic.capture(
-        tmp_path, get=synthetic_get(extra={"code": 0, "hits": 3, "success": True}),
-        start="2026-10-05", end="2026-10-12",
-    )
-    assert result["artifact_sha256"]  # fixed parser + get_news + acquisition succeeded
-    assert result["body_saved"], "public envelope metadata must not lose the replay body"
-    assert result["checks"]["retention"]["status"] == "passed"
-    assert result["articles"]["raw"]["count"] == 3
-    assert result["articles"]["raw"]["invalid_dates"] == 1
-    assert result["articles"]["raw"]["date_min"] == "2026-10-01T12:00:00"
-    assert result["articles"]["raw"]["date_max"] == "2026-10-10T12:00:00"
-    assert result["articles"]["sdk"]["count"] == 3
-    assert result["articles"]["filtered"]["count"] == 1
-    replay = diagnostic.replay(tmp_path, start="2026-10-05", end="2026-10-12")
-    assert replay["acceptance_passed"]
-    assert replay["artifact_sha256"] == result["artifact_sha256"]
-
-
-def test_public_schema_rejection_survives_production_success(tmp_path):
-    from tradingagents import news_diagnostic as diagnostic
-
-    result = diagnostic.capture(
-        tmp_path, get=synthetic_get(extra={"private_token": "SYNTHETIC-DO-NOT-RETAIN"}),
-        start="2026-10-05", end="2026-10-12",
-    )
-    assert result["artifact_sha256"]
-    assert not result["body_saved"]
-    assert result["stage"] != "available", "production must not overwrite retention failure"
-    assert result["checks"]["retention"]["reason"] == "unknown_envelope_fields"
-    assert result["checks"]["production"]["status"] == "passed"
-    assert not result["capture_passed"]
-    assert "SYNTHETIC-DO-NOT-RETAIN" not in (tmp_path / "capture.json").read_text()
-
-
 def test_unknown_envelope_retains_only_validated_projection_and_safe_shape(tmp_path):
     from tradingagents import news_diagnostic as diagnostic
 
@@ -530,39 +493,6 @@ def test_persistence_failure_does_not_overwrite_existing_evidence(tmp_path, name
     assert not result["capture_passed"]
 
 
-@pytest.mark.parametrize("mutation,reason", [
-    ("body", "retained_text_digest_mismatch"),
-    ("sdk_sha256", "sdk_mismatch"),
-    ("request_fingerprint", "request_mismatch"),
-    ("artifact_sha256", "artifact_mismatch"),
-    ("window", "window_mismatch"),
-])
-def test_replay_rejects_changed_evidence_or_bindings(tmp_path, mutation, reason):
-    from tradingagents import news_diagnostic as diagnostic
-
-    diagnostic.capture(tmp_path, get=synthetic_get(), start="2026-10-05", end="2026-10-12")
-    if mutation == "body":
-        with (tmp_path / "public-response.txt").open("a", encoding="utf-8") as handle:
-            handle.write(" ")
-    else:
-        path = tmp_path / "capture.json"
-        receipt = json.loads(path.read_text(encoding="utf-8"))
-        receipt[mutation] = {} if mutation == "window" else "0" * 64
-        path.write_text(json.dumps(receipt), encoding="utf-8")
-    result = diagnostic.replay(tmp_path, start="2026-10-05", end="2026-10-12")
-    assert result["checks"]["replay"]["reason"] == reason
-    assert not result["acceptance_passed"]
-
-
-def test_replay_missing_body_is_a_reported_failure(tmp_path):
-    from tradingagents import news_diagnostic as diagnostic
-
-    result = diagnostic.replay(tmp_path, start="2026-10-05", end="2026-10-12")
-    assert result["checks"]["replay"]["reason"] == "invalid_replay_file"
-    assert result["request_count"] == 0
-    assert not result["acceptance_passed"]
-
-
 def test_duplicate_json_keys_cannot_hide_unretained_data(tmp_path):
     from tradingagents import news_diagnostic as diagnostic
 
@@ -632,20 +562,6 @@ def test_unrecognized_headers_are_not_copied_into_receipts(tmp_path):
     assert result["content_type"] == "application/javascript"
     assert result["content_encoding"] == "unrecognized"
     assert "SYNTHETIC-SECRET" not in (tmp_path / "capture.json").read_text()
-
-
-def test_replay_cannot_pass_acceptance_for_failed_source_capture(tmp_path):
-    from tradingagents import news_diagnostic as diagnostic
-
-    diagnostic.capture(tmp_path, get=synthetic_get(), start="2026-10-05", end="2026-10-12")
-    path = tmp_path / "capture.json"
-    receipt = json.loads(path.read_text(encoding="utf-8"))
-    receipt["capture_passed"] = False
-    path.write_text(json.dumps(receipt), encoding="utf-8")
-    result = diagnostic.replay(tmp_path, start="2026-10-05", end="2026-10-12")
-    assert result["checks"]["production"]["status"] == "passed"
-    assert not result["source_capture_passed"]
-    assert not result["acceptance_passed"]
 
 
 def test_news_diagnostic_replays_fixed_parser_and_production_path(tmp_path):
