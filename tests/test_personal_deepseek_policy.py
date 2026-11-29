@@ -123,6 +123,7 @@ ROLE_MESSAGES = {
     "empty_block": ("bull", [{"type": "text", "text": "  "}], None),
     "nontext_block": ("aggressive", [{"type": "reasoning", "reasoning": REASONING}], None),
     "chinese": ("bull", ROLE_ARGUMENT, ROLE_ARGUMENT),
+    "conservative_empty": ("conservative", None, None),
     "mixed_blocks": ("neutral", [{"type": "reasoning", "reasoning": REASONING},
                                  {"type": "text", "text": ROLE_ARGUMENT}], ROLE_ARGUMENT),
     "manager_template": ("manager", {"recommendation": "Buy", "rationale": " ", "strategic_actions": ""}, None),
@@ -538,6 +539,8 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                         )
                         if role == selected_role:
                             message["content"] = wire_content
+                            if role_case == "conservative_empty":
+                                finish, completion_tokens, reasoning_tokens = "length", 41, 37
                         if role == "bull" and scenario == "synthesis_bull_length":
                             finish, message["content"], completion_tokens, reasoning_tokens = "length", None, 1024, 900
                         break
@@ -848,6 +851,7 @@ def test_personal_entry_deepseek_wire(
     if not full:
         assert "bull_response_diagnostics" not in receipt
         assert "bear_response_diagnostics" not in receipt
+        assert "risk_response_diagnostics" not in receipt
     assert_wire_policy(requests, full=full, quick=quick, effort=effort, limit=limit)
     order = Counter((row["analyst"], row["phase"]) for row in requests)
     assert order["market", "tools"] == (3 if scenario == "fundamentals_metadata" else 2 if not full else 1)
@@ -1072,6 +1076,45 @@ def test_personal_bull_response_excludes_unknown_metadata_and_foreign_calls():
     assert handler.observation == {"role": "bull", "content_presence": "present"}
 
 
+def test_personal_risk_responses_bind_first_start_and_matching_end_per_role():
+    from uuid import uuid4
+
+    from langchain_core.outputs import ChatGeneration, LLMResult
+
+    from scripts.personal_bull_response import PersonalRiskResponses
+
+    handler = PersonalRiskResponses()
+
+    def start(node):
+        call = uuid4()
+        handler.on_chat_model_start({}, [], run_id=call, metadata={"langgraph_node": node})
+        return call
+
+    def end(call, content, **metadata):
+        message = AIMessage(content=content, response_metadata=metadata, additional_kwargs={"reasoning_content": REASONING})
+        handler.on_llm_end(LLMResult(generations=[[ChatGeneration(message=message)]]), run_id=call)
+
+    aggressive = start("Aggressive Analyst")
+    conservative = start("Conservative Analyst")
+    neutral = start("Neutral Analyst")
+    end(start("Conservative Analyst"), PARTIAL)
+    end(start("Bull Researcher"), PARTIAL)
+    end(uuid4(), PARTIAL)
+    assert handler.observations == {}
+    handler.on_llm_error(ValueError(PRIVATE_FIELD), run_id=aggressive)
+    end(aggressive, PARTIAL)
+    end(start("Aggressive Analyst"), PARTIAL)
+    end(neutral, [{"type": "text", "text": PARTIAL}], finish_reason=PRIVATE_FIELD,
+        token_usage={"completion_tokens": 1 << 31, "completion_tokens_details": {"reasoning_tokens": 7}})
+    end(conservative, " \t", finish_reason="stop")
+    end(conservative, PARTIAL, finish_reason="length")
+    assert handler.observations == {
+        "neutral": {"content_presence": "unknown"},
+        "conservative": {"content_presence": "empty", "finish_reason": "stop"},
+    }
+    assert not handler.pending
+
+
 def test_personal_bear_response_projection_bounds_metadata_and_retains_one_observation():
     response = AIMessage(
         content=" \n",
@@ -1152,6 +1195,17 @@ def test_personal_synthesis_requires_role_argument(case, tmp_path, monkeypatch, 
     assert receipt["rating_status"] == "validated_decision"
     audit = json.loads((folder / "report/decision-audit.json").read_bytes())
     assert audit["trading_decision"]["rating"] == "Hold"
+    if case in {"chinese", "conservative_empty"}:
+        roles = {
+            risk: {"content_presence": "present", "finish_reason": "stop", "completion_tokens": 12, "reasoning_tokens": 0}
+            for risk in ("aggressive", "conservative", "neutral")
+        }
+        if case == "conservative_empty":
+            roles["conservative"] = {
+                "content_presence": "empty", "finish_reason": "length", "completion_tokens": 41, "reasoning_tokens": 37,
+            }
+        assert receipt["risk_response_diagnostics"] == {"scope": "first_call_per_role", "roles": roles}
+        assert "risk_response_diagnostics" not in audit
     if role == "trader":
         assert sum(row["phase"] == "trader" for row in requests) == 1
         assert sum(row["phase"] == "trader_fallback" for row in requests) == int(case.startswith("trader_fallback_"))

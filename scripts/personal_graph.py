@@ -349,7 +349,7 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
     from scripts.personal_observations import PersonalNews, snapshot_binding, supplement
 
     graph = state = binding = synthesis = None
-    bull_response = bear_response = None
+    bull_response = bear_response = risk_responses = None
     personal_full = config.get("personal_mode") == "full"
     news = None
     if preparation is not None and "news" in config.get("personal_sources", ()):
@@ -427,12 +427,16 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
             )
             graph_options = {"max_concurrency": 1}
             if personal_full:
-                from scripts.personal_bull_response import PersonalBullResponse
+                from scripts.personal_bull_response import (
+                    PersonalBullResponse,
+                    PersonalRiskResponses,
+                )
                 from tradingagents.personal_research_conclusion import PersonalTraderArgument
 
                 bull_response = PersonalBullResponse()
+                risk_responses = PersonalRiskResponses()
                 trader_argument = PersonalTraderArgument()
-                graph_options["callbacks"] = [bull_response, trader_argument]
+                graph_options["callbacks"] = [bull_response, trader_argument, risk_responses]
             graph.graph = graph.graph.with_config(**graph_options)
             capture_snapshot = preparation is not None and bool({
                 "margin_balance",
@@ -498,6 +502,10 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
         receipt["bull_response_diagnostics"] = bull_response.observation
     if bear_response:
         receipt["bear_response_diagnostics"] = bear_response
+    if risk_responses is not None and risk_responses.observations:
+        receipt["risk_response_diagnostics"] = {
+            "scope": "first_call_per_role", "roles": risk_responses.observations,
+        }
     budget = getattr(graph, "last_analysis_budget", None)
     if budget is not None:
         receipt.update(
