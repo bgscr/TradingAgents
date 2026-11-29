@@ -52,6 +52,10 @@ class Candidate:
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
+    return _build_rig(tmp_path, monkeypatch)
+
+
+def _build_rig(tmp_path, monkeypatch):
     runtime = config_module.get_config()
     runtime.update(
         market_history_mode="authoritative",
@@ -719,12 +723,19 @@ def test_baostock_real_adapter_workflow_counts_session_and_cleanup(monkeypatch, 
 # The compatibility matrix exercises the codec directly BEFORE installing its
 # manifest. It is not the public-entry acceptance, which runs below without a
 # gate mock. No qualification record is inserted in either phase.
-CURRENT_MATRIX = {}
-CURRENT_MATRIX_DETAILS = {}
+MATRIX_SCENARIOS = (
+    "shanghai_primary", "shenzhen_primary", "baostock_fallback", "yahoo_fallback",
+    "confirmed_suspension", "representation_noise", "in_range_gap", "factor_revision",
+    "rate_limit_fallback", "store_corruption_degradation", "concurrent_write", "crash_recovery",
+)
 
 
 @pytest.fixture
 def current_rig(rig, monkeypatch):
+    return _build_current_rig(rig, monkeypatch)
+
+
+def _build_current_rig(rig, monkeypatch):
     from tradingagents.market_history import current_cache as cache
     from tradingagents.picker.tushare_provider import TushareProvider
     monkeypatch.setattr(MarketHistoryStore, "mainland_cutover_ready", REAL_READY)
@@ -795,12 +806,36 @@ def current_roundtrip(rig, live, *, start=None, end=None):
         "provider": live.provider, "symbol": live.symbol, "rows": len(live.frame)}
 
 
-@pytest.mark.parametrize("scenario", [
-    "shanghai_primary", "shenzhen_primary", "baostock_fallback", "yahoo_fallback",
-    "confirmed_suspension", "representation_noise", "in_range_gap", "factor_revision",
-    "rate_limit_fallback", "store_corruption_degradation", "concurrent_write", "crash_recovery",
-])
-def test_current_cache_real_compatibility_matrix(current_rig, monkeypatch, scenario, tmp_path):
+@pytest.fixture(scope="session")
+def matrix_proof(tmp_path_factory):
+    """Run each requested codec scenario in a separate store and return an independent proof."""
+    from tradingagents.market_history import current_cache as cache
+
+    baseline = config_module.get_config()
+    proofs = {}
+
+    def get_proof(scenario):
+        if scenario not in MATRIX_SCENARIOS:
+            raise ValueError("unknown compatibility scenario")
+        if scenario not in proofs:
+            folder = tmp_path_factory.mktemp("matrix")
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(config_module, "_config", baseline)
+                rig = _build_current_rig(_build_rig(folder, patch), patch)
+                proof = _exercise_codec_scenario(rig, patch, scenario, folder)
+                proofs[scenario] = cache.canonical(proof)
+        return json.loads(proofs[scenario])
+
+    return get_proof
+
+
+@pytest.mark.parametrize("scenario", MATRIX_SCENARIOS)
+def test_current_cache_real_compatibility_matrix(matrix_proof, scenario):
+    proof = matrix_proof(scenario)
+    assert proof["live"] == proof["restored"] and proof["lineage"]
+
+
+def _exercise_codec_scenario(current_rig, monkeypatch, scenario, tmp_path):
     from tradingagents.evidence import SourceArtifact
     from tradingagents.market_history import current_cache as cache
     # Bootstrap codec proof independently of any installed acceptance manifest.
@@ -936,24 +971,26 @@ def test_current_cache_real_compatibility_matrix(current_rig, monkeypatch, scena
         _, _, reopened = current_roundtrip(rig, live)
         faults.append({"connection_close_abandons_uncommitted_delete": reopened})
     proof["faults"] = faults
-    CURRENT_MATRIX_DETAILS[scenario] = proof
-    CURRENT_MATRIX[scenario] = {"passed": True, "evidence_sha256": cache.digest(proof)}
+    return proof
 
 
 @pytest.fixture
-def validated_manifest(tmp_path, monkeypatch):
+def validated_manifest(tmp_path, monkeypatch, matrix_proof):
     from tradingagents.market_history import current_cache as cache
-    assert set(CURRENT_MATRIX) == set(cache.SCENARIOS), "real matrix must pass before public-entry acceptance"
-    report = {"matrix": CURRENT_MATRIX, "details": CURRENT_MATRIX_DETAILS,
+    assert set(MATRIX_SCENARIOS) == set(cache.SCENARIOS)
+    details = {scenario: matrix_proof(scenario) for scenario in MATRIX_SCENARIOS}
+    matrix = {scenario: {"passed": True, "evidence_sha256": cache.digest(proof)}
+              for scenario, proof in details.items()}
+    report = {"matrix": matrix, "details": details,
               "verification_sources": {name: cache.source_fingerprints()[name] for name in cache.VERIFICATION_FILES},
               "scope": "isolated-synthetic-current-cache-only", "mechanism_phase": "direct-codec-before-manifest"}
     path = tmp_path / "current-cache-compatibility-manifest.json"
     evidence_path = tmp_path / "current-cache-matrix-evidence.json"
     evidence_path.write_text(cache.canonical(report), encoding="utf-8")
     manifest = {"contract": cache.MANIFEST_CONTRACT, "mechanism": cache.CONTRACT,
-        "sources": cache.source_fingerprints(), "matrix": CURRENT_MATRIX,
-        "details": CURRENT_MATRIX_DETAILS,
-        "matrix_sha256": cache.digest(CURRENT_MATRIX),
+        "sources": cache.source_fingerprints(), "matrix": matrix,
+        "details": details,
+        "matrix_sha256": cache.digest(matrix),
         "evidence": {"path": evidence_path.name, "sha256": cache.sha256(evidence_path.read_bytes()).hexdigest(),
                      "scope": "isolated-synthetic-current-cache-only"}}
     path.write_text(cache.canonical(manifest), encoding="utf-8")

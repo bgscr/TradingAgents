@@ -1,6 +1,7 @@
 """Synthetic security -> bank overlay -> calendar -> real entry precheck regression."""
 import json
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -12,7 +13,7 @@ from tests.test_bank_identity_snapshot import (
     source_layout,
 )
 from tests.test_bounded_mainland_entry import entry
-from tests.test_market_history_persistent_reuse import validated_manifest  # noqa: F401
+from tests.test_market_history_persistent_reuse import matrix_proof, validated_manifest  # noqa: F401
 from tests.test_tushare_sse_prepared_calendar import publication
 from tradingagents import statement_acceptance
 from tradingagents.dataflows import bank_identity_snapshot as bank, config as config_module
@@ -22,14 +23,16 @@ from tradingagents.market_history.store import MarketHistoryStore
 
 START, END = date(2021, 11, 1), date(2026, 11, 1)
 
-def prepare_case(tmp_path, monkeypatch, ticker="600919.SH", *, exchange="SSE", start=START, end=END):
+def prepare_case(tmp_path, monkeypatch, ticker="600919.SH", *, exchange="SSE", start=START, end=END, calendar_authorized=True):
     source, run = source_layout(tmp_path)
     canonical_query = ticker.replace(".SS", ".SH")
     reference = save_exact_snapshot(source, exact_snapshot(canonical_query))
     monkeypatch.setattr(bank, "current_time", lambda now=None: NOW + timedelta(seconds=10) if now is None else now)
     module = entry()
-    session = module.Session(run, source=source, bank_snapshot=reference)
-    session.clock = module.SharedSessionClock(clock=lambda: 100.0, wall_clock=lambda: (NOW + timedelta(seconds=10)).timestamp())
+    # Direct Session tests need the same sibling imports as the bounded launcher.
+    monkeypatch.syspath_prepend(str(Path(module.__file__).parent))
+    session = module.Session(run, source=source, bank_snapshot=reference, calendar_authorized=calendar_authorized)
+    session.clock = module.SharedSessionClock(wall_clock=lambda: (NOW + timedelta(seconds=10)).timestamp())
     session.selection = module.build_explicit_selection(ticker, END.isoformat(), DEFAULT_CONFIG)
     module.validate_selection(session.selection)
     authority(source)
@@ -47,6 +50,14 @@ def prepare_case(tmp_path, monkeypatch, ticker="600919.SH", *, exchange="SSE", s
         with MarketHistoryStore.open(MarketHistoryConfig.from_mapping(config)) as store:
             store.publish_session_calendar(item)
     return module, session, source, run
+
+def test_calendar_precheck_requires_authorization(tmp_path, monkeypatch):
+    module, session, _, run = prepare_case(tmp_path, monkeypatch, start=None, calendar_authorized=False)
+    with pytest.raises(module.Stop, match="^calendar_confirmation_required$"):
+        session.precheck(DEFAULT_CONFIG)
+    assert not (run / "precheck.json").exists()
+    assert not (run / "shared-binding.json").exists()
+
 
 @pytest.mark.parametrize("ticker", ["600919.SH", "600919.SS", "601328.SH", "600895.SH", "600000.SH"])
 def test_new_sse_bank_reaches_real_entry_calendar_precheck(tmp_path, monkeypatch, ticker):
@@ -70,7 +81,7 @@ def test_entry_refuses_missing_wrong_or_untrustworthy_calendar(tmp_path, monkeyp
     ticker = "000001.SZ" if case=="szse_cannot_use_sse" else "600919.SH"
     start = None if case=="no_calendar" else (START+timedelta(days=1) if case=="late_start" else START)
     end = date(2026,10,16) if case=="retained_oct16" else END
-    module, session, _, run = prepare_case(tmp_path, monkeypatch, ticker, exchange="SZSE" if case=="wrong_calendar_exchange" else "SSE", start=start, end=end)
+    _, session, _, run = prepare_case(tmp_path, monkeypatch, ticker, exchange="SZSE" if case=="wrong_calendar_exchange" else "SSE", start=start, end=end)
     if case in {"missing_day", "future_observation"}:
         with MarketHistoryStore.open(MarketHistoryConfig.from_mapping(session.configure(DEFAULT_CONFIG))) as store:
             if case=="missing_day":
@@ -78,9 +89,40 @@ def test_entry_refuses_missing_wrong_or_untrustworthy_calendar(tmp_path, monkeyp
             else:
                 store._connection.execute("UPDATE market_session_calendars SET observed_at='2099-01-01T00:00:00+00:00'")
             store._connection.commit()
-    with pytest.raises(module.Stop, match="market_calendar_not_ready"):
+    from tradingagents import tushare_https
+    from tradingagents.market_history.calendar_preparation import CalendarStopped
+
+    calls = []
+
+    def empty_page(url, payload, timeout, *, coordinated_intake=False):
+        params = payload["params"]
+        calls.append((url, payload["api_name"], params["exchange"], params["start_date"],
+                      params["end_date"], params["limit"], params["offset"]))
+        assert 0 < timeout <= 30 and not coordinated_intake
+        fields = ["exchange", "cal_date", "is_open", "pretrade_date"]
+        assert payload["fields"] == ",".join(fields)
+        return 200, json.dumps({"code": 0, "data": {"fields": fields, "items": []}}).encode()
+
+    monkeypatch.setenv("TUSHARE_TOKEN", "synthetic-calendar-only")
+    monkeypatch.setattr(tushare_https, "send_once", empty_page)
+    pre_send_errors = {
+        "szse_cannot_use_sse": "calendar_refresh_exchange_unsupported",
+        "missing_day": "calendar_store_unreadable",
+        "future_observation": "calendar_store_unreadable",
+    }
+    with pytest.raises(CalendarStopped) as stopped:
         session.precheck(DEFAULT_CONFIG)
-    assert json.loads((run/"precheck.json").read_text())["issues"]
+    assert stopped.value.code == pre_send_errors.get(case, "calendar_acquisition_failed"), (stopped.value.code, calls)
+    admission = run / "calendar-admission.json"
+    if case in pre_send_errors:
+        assert calls == [] and not admission.exists()
+    else:
+        assert calls == [(tushare_https.HTTPS_BASE + "/trade_cal", "trade_cal", "SSE",
+                          "20211101", "20261101", 5000, 0)]
+        assert json.loads(admission.read_text())["calendar_calls"] == 1
+    assert session.phase == "calendar_preparation"
+    assert not (run / "calendar-handoff.json").exists()
+    assert not (run / "precheck.json").exists()
     assert not (run/"shared-binding.json").exists()
     assert not (run/"refresh").exists()
 

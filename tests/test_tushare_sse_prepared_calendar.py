@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 # This fixture requires the actual twelve-case matrix to have passed first.
-from tests.test_market_history_persistent_reuse import validated_manifest  # noqa: F401
+from tests.test_market_history_persistent_reuse import matrix_proof, validated_manifest  # noqa: F401
 from tradingagents import budget_readiness
 from tradingagents.dataflows import config as config_module, market_snapshot
 from tradingagents.dataflows.tushare_market_history import load_calendar
