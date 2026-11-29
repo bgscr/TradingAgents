@@ -25,7 +25,7 @@ import pytest
 from urllib3.response import HTTPResponse
 
 from cli.utils import normalize_ticker_symbol
-from tests.test_analysis_budget import httpx_families, install_network_denial
+from tests.test_analysis_budget import clear_model_client_cache, httpx_families, install_network_denial
 from tests.test_current_tushare_statements import (
     TOOLS,
     request,
@@ -278,7 +278,7 @@ def prepare(tmp_path, monkeypatch, *, enabled=True, cache_only=True, cache_damag
 
     from tradingagents import tushare_financial_https
 
-    _clear_client_cache()
+    clear_model_client_cache()
     settings = runtime_config(tmp_path)
     settings.update(
         llm_provider="deepseek", quick_think_llm=MODELS[0], deep_think_llm=MODELS[1],
@@ -346,16 +346,7 @@ def _assert_cache_unchanged(path, before):
 def _close(graph):
     for llm in (graph.quick_thinking_llm, graph.deep_thinking_llm):
         llm.root_client.close()
-    _clear_client_cache()
-
-
-def _clear_client_cache():
-    # LangChain shares these SDK-owned clients across graph instances. Each
-    # fixture must build a fresh real client, never reuse one closed by a test.
-    from langchain_openai.chat_models import _client_utils
-
-    _client_utils._cached_sync_httpx_client.cache_clear()
-    _client_utils._cached_async_httpx_client.cache_clear()
+    clear_model_client_cache()
 
 
 @pytest.mark.parametrize("enabled,alpha", [(True, "configured"), (False, "configured"),

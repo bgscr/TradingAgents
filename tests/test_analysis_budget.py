@@ -7,6 +7,7 @@ import socket
 import ssl
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from hashlib import sha256
 from importlib import import_module
 from importlib.util import find_spec
@@ -42,7 +43,29 @@ def clear_model_client_cache():
     from langchain_openai.chat_models import _client_utils
 
     _client_utils._cached_sync_httpx_client.cache_clear()
-    _client_utils._cached_async_httpx_client.cache_clear()
+    # Some releases construct a new async client for every model.
+    cached_async = getattr(_client_utils, "_cached_async_httpx_client", None)
+    if cached_async is not None:
+        cached_async.cache_clear()
+
+
+@pytest.mark.parametrize("async_cached", [True, False])
+def test_fixture_clears_only_clients_cached_by_the_sdk(monkeypatch, async_cached):
+    from langchain_openai.chat_models import _client_utils
+
+    sync_client = lru_cache(maxsize=1)(object)
+    async_client = lru_cache(maxsize=1)(object)
+    sync_client()
+    monkeypatch.setattr(_client_utils, "_cached_sync_httpx_client", sync_client)
+    if async_cached:
+        async_client()
+        monkeypatch.setattr(_client_utils, "_cached_async_httpx_client", async_client, raising=False)
+    else:
+        monkeypatch.delattr(_client_utils, "_cached_async_httpx_client", raising=False)
+
+    clear_model_client_cache()
+    assert sync_client.cache_info().currsize == 0
+    assert async_client.cache_info().currsize == 0
 
 
 class OfflineNetworkAttempt(BaseException):
