@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from scripts import personal_announcement_attempt as announcement
 from scripts.personal_bootstrap import write_local
 from scripts.personal_evidence import (
     MAX_CANDIDATES,
@@ -136,35 +137,77 @@ def reviewed_packet(root, checksum, request):
     return ids, originals
 
 
-def collect(root, request, replay_sha256, originals_sha256, check_time):
+def reviewed_originals(root, checksum, request, attempt, selected):
+    if not checksum:
+        return {}
+    packet = pinned_packet(root, ".supplement-originals", checksum)
+    fields = {"contract", "ticker", "session", "originals"}
+    contract = "personal-reviewed-originals.v1"
+    if attempt is not None:
+        fields.add("attempt")
+        contract = "personal-reviewed-originals.v2"
+    if not (
+        type(packet) is dict
+        and set(packet) == fields
+        and packet["contract"] == contract
+        and packet.get("attempt") == attempt
+        and symbol(packet["ticker"]) == request.ticker
+        and packet["session"] == request.session
+        and type(packet["originals"]) is dict
+        and len(packet["originals"]) <= MAX_CANDIDATES
+        and (attempt is None or set(packet["originals"]).issubset(selected))
+    ):
+        raise ValueError("original_binding")
+    return packet["originals"]
+
+
+def collect(root, request, replay_sha256, originals_sha256, check_time, *, ticket=None):
+    details = {}
+    catalog_times = {}
+    attempt = None
     if replay_sha256:
         ids, originals = reviewed_packet(root, replay_sha256, request)
         discovery_sha256 = replay_sha256
     else:
-        ids, discovery_sha256 = discover(request, root)
-        originals = {}
-        if originals_sha256:
-            packet = pinned_packet(root, ".supplement-originals", originals_sha256)
-            if not (
-                type(packet) is dict
-                and set(packet) == {"contract", "ticker", "session", "originals"}
-                and packet["contract"] == "personal-reviewed-originals.v1"
-                and symbol(packet["ticker"]) == request.ticker
-                and packet["session"] == request.session
-                and type(packet["originals"]) is dict
-                and len(packet["originals"]) <= MAX_CANDIDATES
-            ):
-                raise ValueError("original_binding")
-            originals = packet["originals"]
+        if ticket is None:
+            ids, discovery_sha256 = discover(request, root)
+        else:
+            result, catalog_times, response_sha256 = announcement.read_attempt(
+                root, request, ticket
+            )
+            attempt = result["attempt"]
+            ids, discovery_sha256 = result["candidates"], ticket.split(".")[1]
+            details = {
+                "attempt": attempt,
+                "discovery_sha256": discovery_sha256,
+                "source_sha256": result["source_sha256"],
+                "producer_mode": result["mode"],
+                "producer_status": result["status"],
+                "candidate_count": len(ids),
+                "locators_sha256": result["locators_sha256"],
+                "source_response_sha256": response_sha256,
+            }
+            if result["status"] != "ok":
+                return {**details, "status": result["status"]}
+        originals = reviewed_originals(root, originals_sha256, request, attempt, ids)
     records, rejected = [], []
     bounds = window(request.session)
     for identifier in ids:
         check_time()
         try:
-            records.append(verify(originals.get(identifier), request.ticker, bounds))
+            original = originals.get(identifier)
+            record = (
+                announcement.verified_original(
+                    identifier, original, request.ticker, bounds, catalog_times[identifier]
+                )
+                if attempt
+                else verify(original, request.ticker, bounds)
+            )
+            records.append(record)
         except InvalidEvidence as exc:
             rejected.append({"candidate": identifier, "reason": str(exc)})
     return {
+        **details,
         **summarize(records, rejected),
         "candidate_count": len(ids),
         "discovery_sha256": discovery_sha256,
@@ -180,6 +223,8 @@ def plain_text(appendix):
         f"核验方式  {appendix['mode']}",
         f"核心报告 SHA-256  {appendix['core']['report_sha256']}",
     ]
+    if appendix["mode"] == "offline_announcement_attempt":
+        lines.append("断网合成公告目录测试；本次未执行官方公告获取。")
     for doc in appendix["documents"]:
         lines.extend(
             [
@@ -239,7 +284,15 @@ def publish(folder, receipt, appendix, check_time):
 
 
 def attach(
-    root, receipt, replay_sha256, *, originals_sha256=None, maximum, deadline, wall_deadline
+    root,
+    receipt,
+    replay_sha256,
+    *,
+    originals_sha256=None,
+    ticket=None,
+    maximum,
+    deadline,
+    wall_deadline,
 ):
     """Single writer, after the original terminal receipt is durable and credentials scope closed."""
     limit = min(deadline - 1, time.monotonic() + 4)
@@ -273,7 +326,9 @@ def attach(
         else:
             try:
                 discovery_time()
-                result = collect(root, request, replay_sha256, originals_sha256, discovery_time)
+                result = collect(
+                    root, request, replay_sha256, originals_sha256, discovery_time, ticket=ticket
+                )
                 discovery_time()
             except TimeoutError:
                 result = {"status": "timeout"}
@@ -292,8 +347,12 @@ def attach(
             "session": session,
             "start": request.start,
             "cutoff": request.cutoff,
-            "adapter_revision": REVISION,
-            "mode": "reviewed_replay" if replay_sha256 else "candidate_file",
+            "adapter_revision": announcement.PRODUCER_COMMIT if ticket else REVISION,
+            "mode": "offline_announcement_attempt"
+            if ticket
+            else "reviewed_replay"
+            if replay_sha256
+            else "candidate_file",
             "packet_sha256": replay_sha256,
             "originals_sha256": originals_sha256,
             "external_requests": 0,

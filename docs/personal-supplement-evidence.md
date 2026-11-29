@@ -31,6 +31,32 @@ Personal Full 成功发布核心报告并写完最终用量后，可以从同一
 
 每次至多读取一份 8 KiB 候选文件和一份 256 KiB 审核包，最多 12 条候选；回放只读取一份 256 KiB 包。两种模式的网络请求上限均为零，不读取 Cookie，不向子进程传递凭据。总尝试额度已满、剩余时间不足、权限失败、断连、超时、包无法核验分别降级；核心报告和原退出码继续可用。补证设置 4 秒的本地工作时限，服从更早的 Full 截止点并在 Full 总截止前预留 1 秒；在补证时限内另为发布保留 1 秒。如果进入附录时总时限已不足，标准输出返回超时，磁盘保留已完成的核心回执。时间检查在有界操作之间进行，PowerShell 的原总时限仍然生效。
 
+## 本地双仓公告导出实验（v2）
+
+本地 MyAgentSearch 分支 `feat/tradingagents-announcement-export` 提供 `agent-reach announcement-export`。本次配对的生产者提交是 `d86d4bd3c468b6bcf09940dc41f610baefd38028`。消费者单独固定了已审查适配模块的 LF 归一化 SHA-256。单凭文件中的版本字段或摘要不能鉴别程序身份；下方联测先核对两个工作树干净且 HEAD 与指定提交相符。v1 继续使用自己的固定版本。v2 需要显式选择，常规 Full 和远端 v1 分支都不依赖这个本地提交。
+
+生产者目前只实现上交所公告目录的**合成传输边界**。没有注册线上接口。每次调用分配一个新的尝试 ID，成功时先写定位文件，接着原子发布本次终态；空成功、超时、没有适配器、额度用尽和无效响应可以区分。定位文件列出目录行中的标的、原始发布者、公告 ID、版本、原始 URL 和精确发布时间，通过摘要关联本次源响应。读取者只接受本次标准输出中返回的 `<attempt>.<sha256>` 票据；生产者退出码 2 表示没有可交接的新票据。具体命令和预算见生产者分支的 `docs/announcement-export.md`。
+
+在原入口同时传 `-SupplementEvidence -SupplementTicket <票据> -SupplementOriginalsSha256 <独立审核包摘要>`。v2 审核包使用 `personal-reviewed-originals.v2`，除 v1 的标的、会话和原文映射外还必须有本次 `attempt`。每条原文要有独立核实的 `version`。双方基于协议标签、证券、原作者、官方文档 ID、官方版本和原始 URL 重算同一个候选 ID；两份公告互换会被排除。消费者还检查目录和审核记录的发布时间，并沿用 v1 正文、可得时间、观察时间和转载核验。一次尝试只能绑定一个 Full run；失败保留其原因和摘要，不转用旧票据或 v1 清单。所有 v2 附录注明断网实验。
+
+以下命令只执行双仓断网联测。先进入交付的 TradingAgents 功能 worktree，把 `$expectedConsumer` 设为交付回执中的完整消费者提交号。
+
+```powershell
+$env:MYAGENTSEARCH_OFFLINE_CHECKOUT = 'C:\prj\worktrees\MyAgentSearch-announcement-export'
+$env:MYAGENTSEARCH_OFFLINE_PYTHON = 'C:\prj\MyAgentSearch\.venv\Scripts\python.exe'
+$env:TRADINGAGENTS_OFFLINE_COMMIT = $expectedConsumer
+$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = '1'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$env:PYTHON_DOTENV_DISABLED = '1'
+$env:TUSHARE_TOKEN = 'synthetic-example'
+$env:DEEPSEEK_API_KEY = 'synthetic-example'
+$t = Join-Path $env:USERPROFILE ('.ta' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+if (Test-Path -LiteralPath $t) { throw 'Expected a new test directory' }
+& 'C:\prj\TradingAgents\.venv\Scripts\python.exe' -B -m pytest -q -p no:cacheprovider --basetemp $t tests/test_announcement_pair.py
+```
+
+正式启用前仍须获得官方目录接口资料与访问授权、可执行的物理请求总预算与硬超时，以及真实公告版本、原件与三类时间的独立留存记录。目录候选、合成数据、事后抓取时间均不能补出历史可得证据。
+
 ## 在 Windows 离线复跑
 
 在功能 worktree 的 PowerShell 7 中，使用已安装项目依赖的 Python。以下测试只产生新的临时合成工作目录。PowerShell 入口测试使用临时虚拟环境中的测试传输，替换金融与模型远程调用并拦截网络。

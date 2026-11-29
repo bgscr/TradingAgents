@@ -69,8 +69,10 @@ def snapshot(folder):
     }
 
 
-@pytest.mark.skipif(os.name != "nt", reason="requires the actual Windows launcher")
-def test_windows_full_evidence(tmp_path_factory):
+@pytest.fixture
+def windows_full_launcher(tmp_path_factory):
+    if os.name != "nt":
+        pytest.skip("requires the actual Windows launcher")
     # Leave room for content-addressed report and authority paths on legacy Windows hosts.
     tmp_path = tmp_path_factory.mktemp("ev")
     pwsh = shutil.which("pwsh")
@@ -142,7 +144,7 @@ except BaseException:
         DEEPSEEK_API_KEY="synthetic-example",
     )
 
-    def launch(*flags, documents=None, replay=False, check_only=False):
+    def launch(*flags, documents=None, replay=False, check_only=False, prepare=None):
         # Each synthetic feed starts at the same clock time. Give each launch an empty store.
         project = tmp_path / str(next(runs))
         (project / "scripts").mkdir(parents=True)
@@ -151,6 +153,8 @@ except BaseException:
         if documents is not None:
             pin = write_inputs(project, documents, replay=replay)
             flags += ("-SupplementReplaySha256" if replay else "-SupplementOriginalsSha256", pin)
+        if prepare is not None:
+            flags += prepare(project)
         proc = subprocess.run(
             [
                 pwsh,
@@ -196,6 +200,11 @@ except BaseException:
         assert (folder / pointer["text_path"]).is_file()
         return appendix
 
+    return launch, env, trace
+
+
+def test_windows_full_evidence(windows_full_launcher):
+    launch, env, trace = windows_full_launcher
     code, stopped = launch("-SupplementEvidence", check_only=True)
     assert code == 2 and "supplement_evidence" not in stopped and not trace.exists()
     assert launch() is None

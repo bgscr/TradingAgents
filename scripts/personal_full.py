@@ -232,6 +232,7 @@ def main(argv=None):
     parser.add_argument("--basic", action="store_true")
     parser.add_argument("--supplement-evidence", action="store_true",
                         help="Attach separately verified public evidence after a completed Full run")
+    parser.add_argument("--supplement-ticket", help="Select one offline producer attempt by UUID and file digest")
     supplement_input = parser.add_mutually_exclusive_group()
     supplement_input.add_argument("--supplement-originals-sha256",
                                   help="SHA-256 of the independently reviewed originals for candidate discovery")
@@ -247,6 +248,11 @@ def main(argv=None):
         help="Locally declared account points for the optional moneyflow_dc lookup",
     )
     args = parser.parse_args(argv)
+    if args.supplement_ticket is not None and not (
+        args.supplement_evidence and not args.supplement_replay_sha256
+        and re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", args.supplement_ticket)
+    ):
+        parser.error("--supplement-ticket requires --supplement-evidence and an exclusive attempt ticket")
     selection_digest = args.supplement_replay_sha256 or args.supplement_originals_sha256
     if selection_digest is not None and not (
         args.supplement_evidence and re.fullmatch("[0-9a-f]{64}", selection_digest)
@@ -423,7 +429,7 @@ def finish(args, result, keys, config, started, session):
     supplement_limit = None
     if (
         args.supplement_evidence and not args.basic and not args.skip_news
-        and (not args.prepared_data or args.supplement_replay_sha256)
+        and (not args.prepared_data or args.supplement_replay_sha256 or args.supplement_ticket)
     ):
         # The graph subtracts its admitted calls from session.maximum for the final data phase.
         # Compare the final all-phase receipt to the original total exactly once.
@@ -447,6 +453,7 @@ def finish(args, result, keys, config, started, session):
         receipt["supplement_evidence"] = attach(
             ROOT / "reports" / "personal", receipt, args.supplement_replay_sha256,
             originals_sha256=args.supplement_originals_sha256,
+            ticket=args.supplement_ticket,
             maximum=supplement_limit,
             deadline=started[1] + config["analysis_timeout_seconds"],
             wall_deadline=started[0] + config["analysis_timeout_seconds"],

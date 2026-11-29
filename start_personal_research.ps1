@@ -5,6 +5,7 @@ param(
     [switch] $Basic,
     [switch] $SkipNews,
     [switch] $SupplementEvidence,
+    [ValidatePattern('^[0-9a-f]{32}\.[0-9a-f]{64}$')] [string] $SupplementTicket,
     [ValidatePattern('^[0-9a-f]{64}$')] [string] $SupplementReplaySha256,
     [ValidatePattern('^[0-9a-f]{64}$')] [string] $SupplementOriginalsSha256,
     [switch] $SkipMargin,
@@ -53,6 +54,7 @@ $selection = @()
 if ($PreparedData) { $selection += '--prepared-data' }
 if ($Basic) { $selection += '--basic' }
 if ($SupplementEvidence) { $selection += '--supplement-evidence' }
+if ($PSBoundParameters.ContainsKey('SupplementTicket')) { $selection += @('--supplement-ticket', $SupplementTicket) }
 if ($PSBoundParameters.ContainsKey('SupplementReplaySha256')) {
     $selection += @('--supplement-replay-sha256', $SupplementReplaySha256)
 }
