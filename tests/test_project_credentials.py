@@ -226,14 +226,27 @@ def test_financial_receipt_verifier_explicitly_binds_credential_mode_and_counts(
         assert not finance._initialization_verified(changed, 'live', project_env=True)
 
 
-def test_financial_parser_rejects_other_destination_before_file_or_worker(tmp_path, monkeypatch, capsys):
+def set_finance_cli(monkeypatch, finance, arguments):
+    import argparse
+    import sys
     from types import SimpleNamespace
+
+    class FinanceParser(argparse.ArgumentParser):
+        def parse_args(self):
+            return super().parse_args(arguments)
+
+    monkeypatch.setattr(finance, 'sys', SimpleNamespace(
+        flags=SimpleNamespace(isolated=True, no_site=True),
+        dont_write_bytecode=True, executable=sys.executable,
+    ))
+    monkeypatch.setattr(finance, 'argparse', SimpleNamespace(ArgumentParser=FinanceParser, SUPPRESS=argparse.SUPPRESS))
+
+
+def test_financial_parser_rejects_other_destination_before_file_or_worker(tmp_path, monkeypatch, capsys):
     finance = module('accept_financial_statements')
     source = tmp_path / 'source'
     monkeypatch.setattr(finance, 'SOURCE', source)
-    monkeypatch.setattr(finance.sys, 'flags', SimpleNamespace(isolated=True, no_site=True))
-    monkeypatch.setattr(finance.sys, 'dont_write_bytecode', True)
-    monkeypatch.setattr(finance.sys, 'argv', ['finance', '--output', str(source / 'reports/bounded-runs/a/refresh'),
+    set_finance_cli(monkeypatch, finance, ['--output', str(source / 'reports/bounded-runs/a/refresh'),
                         '--destination', 'https://api.tushare.pro', '--account', 'synthetic',
                         '--ticker', '601328.SH', '--as-of', '2026-10-16',
                         '--shared-binding', str(tmp_path / 'never-read.json'),
@@ -259,41 +272,83 @@ def test_financial_worker_rejects_forged_destination_before_guard_or_secret(tmp_
     assert result['failure']['error_code'] == 'acceptance_initialization_failed'
 
 
-def test_real_finance_coordinator_consumes_project_mode_receipts_without_relaxing_reuse(tmp_path, monkeypatch):
+@pytest.mark.parametrize('relation', ['matching', 'missing-digest', 'reuse-period-mismatch'])
+def test_real_finance_coordinator_consumes_project_mode_receipts_without_relaxing_reuse(
+    tmp_path, monkeypatch, relation,
+):
+    import copy
+    import shutil
     from types import SimpleNamespace
+
+    from tests.test_financial_acceptance_scope import fake_https, sample_rows
+    from tests.test_shared_statement_binding import REQUEST, shared
+    from tradingagents import statement_acceptance
+
     finance = module('accept_financial_statements')
     entry = module('analyze_mainland_bounded')
     source = tmp_path / 'synthetic-project'
     root = entry.reserve_session(source / 'reports/bounded-runs')
     output = root / 'refresh'
+    verifier = Path('tradingagents/dataflows/current_statement_diagnostics.py')
+    (source / verifier.parent).mkdir(parents=True)
+    shutil.copyfile(ROOT / verifier, source / verifier)
+    assert (source / verifier).read_bytes() == (ROOT / verifier).read_bytes()
     monkeypatch.setattr(finance, 'SOURCE', source)
     original_allowed = finance.output_path_allowed
     monkeypatch.setattr(finance, 'output_path_allowed', lambda path: original_allowed(path, source))
     monkeypatch.setattr(finance, 'identities', lambda: {'synthetic_layout': 'fixed'})
-    monkeypatch.setattr(finance, 'load_shared_binding', lambda *a, **k: {'synthetic': True})
-    monkeypatch.setattr(finance.sys, 'flags', SimpleNamespace(isolated=True, no_site=True))
-    monkeypatch.setattr(finance.sys, 'dont_write_bytecode', True)
-    monkeypatch.setattr(finance.sys, 'argv', ['finance', '--output', str(output),
-                        '--destination', finance.PROJECT_ENV_DESTINATION, '--account', 'synthetic',
-                        '--ticker', '601328.SH', '--as-of', '2026-10-16',
-                        '--shared-binding', str(root / 'synthetic-binding.json'),
-                        '--authorize-live', '--authorize-initialization-probes', '--use-project-env'])
+
+    binding, storage = shared.__wrapped__(tmp_path)
+    binding_file = root / 'synthetic-binding.json'
+    binding_file.write_text(json.dumps(binding), encoding='utf-8')
+    options = dict(**REQUEST, shared_binding=binding, shared_storage=storage)
+    fixture_calls = fake_https(monkeypatch, sample_rows)
+    seeded = statement_acceptance.acquire(tmp_path / 'fixture', **options, token=TOKEN)
+    assert seeded['status'] == 'acquired' and seeded['physical_requests'] == len(fixture_calls) == 3
+
+    # Both worker phases start with the same populated synthetic cache.
+    live = statement_acceptance.acquire(tmp_path / 'first', **options, token=TOKEN)
+    reuse = statement_acceptance.reuse(tmp_path / 'second', **options)
+    assert (live['status'], reuse['status']) == ('acquired', 'reused')
+    assert live['physical_requests'] == reuse['physical_requests'] == reuse['client_attempts'] == 0
+    assert len(fixture_calls) == 3
+    assert live['views'] == reuse['views'] and len(live['views']) == 6
+
+    set_finance_cli(monkeypatch, finance, ['--output', str(output),
+                    '--destination', REQUEST['destination'], '--account', REQUEST['account'],
+                    '--ticker', REQUEST['ticker'], '--as-of', REQUEST['as_of'],
+                    '--shared-binding', str(binding_file),
+                    '--authorize-live', '--authorize-initialization-probes', '--use-project-env'])
     calls = []
+
     def transport(command, **kwargs):
         role = command[-1]
         calls.append(role)
         assert 'TUSHARE_TOKEN' not in kwargs['env'] and 'DEEPSEEK_API_KEY' not in kwargs['env']
-        result = valid_initialization_receipt(finance, project_env=role == 'live', role=role)
-        result.update(status='acquired' if role == 'live' else 'reused', pid=1 if role == 'live' else 2,
-                      canonical_symbol='601328.SS', physical_requests=0, client_attempts=0,
-                      views={str(i): {'checked_at': 'synthetic-fixed-time'} for i in range(6)},
+        result = copy.deepcopy({'live': live, 'reuse': reuse}[role])
+        result.update(valid_initialization_receipt(finance, project_env=role == 'live', role=role))
+        result.update(pid=1 if role == 'live' else 2,
                       guard_probes=dict.fromkeys(('socket', 'environment', 'file'), 'blocked'),
                       access_during_application=dict.fromkeys(('network', 'credentials', 'subprocess', 'outside_write'), 0))
-        (output / (role + '.json')).write_text(json.dumps(result))
+        view = result['views']['get_balance_sheet:quarterly']
+        if relation == 'missing-digest':
+            del view['sha256']  # Both summaries agree but lack required evidence.
+        elif relation == 'reuse-period-mismatch' and role == 'reuse':
+            view['periods'] = ['2000-12-31']
+        (output / (role + '.json')).write_text(json.dumps(result), encoding='utf-8')
         return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(finance.subprocess, 'run', transport)
-    assert finance.main() == 0
-    assert calls == ['live', 'reuse']
-    assert json.loads((output / 'contract.json').read_text())['credential_mode'] == 'project_env'
-    assert json.loads((output / 'result.json').read_text())['physical_requests'] == [0, 0]
 
+    monkeypatch.setattr(finance, 'subprocess', SimpleNamespace(run=transport))
+    status = finance.main()
+    assert calls == ['live', 'reuse']
+    contract = json.loads((output / 'contract.json').read_text())
+    assert contract['credential_mode'] == 'project_env' and contract['request']['shared_binding'] == binding
+    result = json.loads((output / 'result.json').read_text())
+    assert result['physical_requests'] == [0, 0]
+    if relation == 'matching':
+        assert status == 0 and result['passed'] is True and result['status'] == 'passed'
+        assert result['same_six_views_and_timestamps'] is True
+    else:
+        assert status == 1 and result['passed'] is False and result['status'] == 'stopped'
+        assert result['failed_phase'] == 'reuse'
+        assert result['failure']['error_code'] == 'acceptance_comparison_failed'
