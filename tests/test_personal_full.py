@@ -557,3 +557,92 @@ def test_real_personal_graph_to_chinese_report(
             encoding="utf-8"
         )
     )
+
+
+@pytest.mark.parametrize(
+    "failure,stage,category,last_completed,last_failed",
+    [
+        ("manager", "graph_execution", "unknown", "bear", "research_manager"),
+        ("between_roles", "graph_execution", "unknown", "bear", None),
+        ("publication", "report_publication", "os_error", "research_manager", None),
+    ],
+)
+def test_personal_full_generic_failure_progress(
+    tmp_path, monkeypatch, capsys, failure, stage, category, last_completed, last_failed
+):
+    from langgraph.graph import END, START, StateGraph
+    from tradingagents.graph import trading_graph
+    from tradingagents.terminal_contract import TerminalContract
+
+    private = "synthetic-private-body synthetic-provider-error"
+    observed = []
+
+    def bear(value):
+        observed.append("bear")
+        return value
+
+    def manager(value):
+        observed.append("research_manager")
+        if failure == "manager":
+            raise RuntimeError(private)
+        return value
+
+    class FixtureGraph:
+        deep_thinking_llm = None
+
+        def __init__(self, **kwargs):
+            workflow = StateGraph(str)
+            workflow.add_node("Bear Researcher", bear)
+            workflow.add_edge(START, "Bear Researcher")
+            if failure == "between_roles":
+                workflow.add_edge("Bear Researcher", END)
+            else:
+                workflow.add_node("Research Manager", manager)
+                workflow.add_edge("Bear Researcher", "Research Manager")
+                workflow.add_edge("Research Manager", END)
+            self.graph = workflow.compile()
+
+        def _run_graph(self):
+            self.graph.invoke(private)
+            if failure == "between_roles":
+                raise RuntimeError(private)
+            empty = {"covered_count": 0, "total_count": 0, "ratio": 0.0}
+            terminal = TerminalContract.model_validate({
+                "lifecycle_status": "completed", "terminal_outcome_kind": "analysis_outcome",
+                "analysis_outcome_sha256": "0" * 64, "evidence_integrity_status": "insufficient",
+                "coverage": dict.fromkeys(("source_availability", "validated_facts", "decision_assertions"), empty),
+            })
+            return {"terminal_contract": terminal.model_dump(mode="json")}, None
+
+        def propagate(self, ticker, day):
+            try:
+                return self._run_graph()
+            finally:
+                self.last_analysis_budget = {"admitted_attempts": 0, "data_attempts": 0, "model_attempts": 0}
+
+        def save_reports(self, state, ticker, output):
+            observed.append("publication")
+            raise OSError(private)
+
+    monkeypatch.setattr(trading_graph, "TradingAgentsGraph", FixtureGraph)
+    receipt = personal_graph.run(
+        {"personal_mode": "full", "personal_verified_inputs": {}, "analysis_timeout_seconds": 60,
+         "analysis_budget_enabled": True}, "600895.SS", "2026-11-26", tmp_path,
+        (time.time(), time.monotonic()),
+    )
+    expected = {"last_entered_stage": stage, "category": category, "last_completed_role_node": last_completed}
+    if last_failed:
+        expected["last_failed_role_node"] = last_failed
+    calls = ["bear"] if failure == "between_roles" else ["bear", "research_manager"]
+    assert observed == calls + (["publication"] if failure == "publication" else [])
+    assert receipt["failure_diagnostics"] == expected
+    assert receipt["error"] == "research_or_publication_failed" and receipt["status"] == "failed"
+    assert receipt["rating_status"] == "unavailable" and not receipt["report_written"]
+    assert receipt["usage_final"] is True
+    assert receipt["admitted_attempts"] == receipt["model_attempts"] == receipt["data_attempts"] == 0
+    folder = tmp_path / receipt["run_id"]
+    path = folder / "status.json"
+    assert list(folder.iterdir()) == [path]
+    raw = path.read_text(encoding="utf-8")
+    assert json.loads(raw) == receipt and all(word not in raw for word in private.split())
+    assert capsys.readouterr() == ("", "")

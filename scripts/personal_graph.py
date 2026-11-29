@@ -357,7 +357,7 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
     from scripts.personal_observations import PersonalNews, snapshot_binding, supplement
 
     graph = state = binding = synthesis = None
-    bull_response = bear_response = risk_responses = None
+    bull_response = bear_response = risk_responses = role_progress = None
     personal_full = config.get("personal_mode") == "full"
     news = None
     if preparation is not None and "news" in config.get("personal_sources", ()):
@@ -438,13 +438,15 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
                 from scripts.personal_bull_response import (
                     PersonalBullResponse,
                     PersonalRiskResponses,
+                    PersonalRoleProgress,
                 )
                 from tradingagents.personal_research_conclusion import PersonalTraderArgument
 
                 bull_response = PersonalBullResponse()
                 risk_responses = PersonalRiskResponses()
                 trader_argument = PersonalTraderArgument()
-                graph_options["callbacks"] = [bull_response, trader_argument, risk_responses]
+                role_progress = PersonalRoleProgress()
+                graph_options["callbacks"] = [bull_response, trader_argument, risk_responses, role_progress]
             graph.graph = graph.graph.with_config(**graph_options)
             capture_snapshot = preparation is not None and bool({
                 "margin_balance",
@@ -504,8 +506,20 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
             except Exception:
                 # Keep the original transport/budget stop and the pre-existing audit.
                 receipt["report_written"] = False
-    except Exception:
+    except Exception as exc:
         receipt["error"] = "research_or_publication_failed"
+        if personal_full:
+            category = "unknown"
+            if isinstance(exc, TimeoutError):
+                category = "timeout_error"
+            elif isinstance(exc, OSError):
+                category = "os_error"
+            elif isinstance(exc, ValueError):
+                category = "value_error"
+            receipt["failure_diagnostics"] = {
+                "last_entered_stage": stop_stage, "category": category,
+                **(role_progress.observation if role_progress is not None else {}),
+            }
     if bull_response is not None and bull_response.observation:
         receipt["bull_response_diagnostics"] = bull_response.observation
     if bear_response:

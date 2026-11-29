@@ -43,6 +43,40 @@ def _response_fields(response):
     return fields
 
 
+class PersonalRoleProgress(BaseCallbackHandler):
+    """Observe serial debate node callbacks without retaining their inputs or outputs."""
+
+    roles = {
+        "Bull Researcher": "bull", "Bear Researcher": "bear", "Research Manager": "research_manager",
+        "Trader": "trader", **_RISK_ROLES, "Portfolio Manager": "portfolio_manager",
+    }
+
+    def __init__(self):
+        self.pending = None
+        self.observation = {}
+
+    def on_chain_start(self, serialized, inputs, *, run_id, name=None, metadata=None, tags=None, **kwargs):
+        metadata = metadata or {}
+        step = metadata.get("langgraph_step")
+        if (
+            self.pending is None and isinstance(name, str) and name in self.roles
+            and metadata.get("langgraph_node") == name and type(step) is int
+            and f"graph:step:{step}" in (tags or ())
+        ):
+            self.pending = (run_id, self.roles[name])
+
+    def _finish(self, run_id, field):
+        if self.pending is not None and self.pending[0] == run_id:
+            self.observation[field] = self.pending[1]
+            self.pending = None
+
+    def on_chain_end(self, outputs, *, run_id, **kwargs):
+        self._finish(run_id, "last_completed_role_node")
+
+    def on_chain_error(self, error, *, run_id, **kwargs):
+        self._finish(run_id, "last_failed_role_node")
+
+
 class PersonalBullResponse(BaseCallbackHandler):
     def __init__(self):
         self.pending = None
