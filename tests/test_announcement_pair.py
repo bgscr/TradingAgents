@@ -23,6 +23,7 @@ IDS = {
     "notice-b": "1561fc9d7957172055679b1965b5fda44a06f0a45c0a89cd575e666f504186a6",
     "notice-c": "ed2843061d55e33836ee5321d544f02e7101cd5c91b74eb4ef5bd0254a7ac29c",
     "notice-d": "60cd6e5603b909c1639701ab570829ba6a50072ad8629d7b2b886b3fee4594d6",
+    "notice-e": "2184f506383848ed6f01303a9afbd150839bf7bea5e9195da4d5b2b4ea259d3d",
 }
 # This is the normal producer CLI module. Install the transport guard before importing it.
 GUARDED_CLI = """
@@ -193,10 +194,11 @@ def test_paired_windows_cli(exporter, windows_full_launcher):  # noqa: F811
     def mismatched(project):
         ticket, _, _ = exporter(project, [catalog_row(k) for k in IDS])
         records = {IDS[k]: reviewed_original(k) for k in IDS}
-        a, b, c, d = IDS.values()
+        a, b, c, d, e = IDS.values()
         records[a], records[b] = records[b], records[a]
         records[c]["retrieved_at"] = "2024-02-29T15:00:01+08:00"
         del records[d]["version"]
+        records[e]["available_at"] = "2024-02-28T09:21:00+07:80"
         return full_args(project, ticket, records)
 
     rejected = launch("-SupplementEvidence", prepare=mismatched)
@@ -206,6 +208,7 @@ def test_paired_windows_cli(exporter, windows_full_launcher):  # noqa: F811
         IDS["notice-b"]: "candidate_original_mismatch",
         IDS["notice-c"]: "outside_window",
         IDS["notice-d"]: "document_version",
+        IDS["notice-e"]: "imprecise_time",
     }
 
     def failed_then_stale(project, *, timeout):

@@ -23,6 +23,7 @@ PRODUCER_COMMIT = "222239c22e964170abc2f68e9db75a7416a329f4"
 SOURCE_SHA256 = "1f25d3a2d83b04e467ba875c040e7c68eab81932adca45588887ca9a34d5dd78"
 TICKET = re.compile(r"([0-9a-f]{32})\.([0-9a-f]{64})")
 TERMINALS = {"ok", "timeout", "unavailable", "invalid_response", "budget_exhausted"}
+OFFSET = re.compile(r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z")
 NON_VERSIONS = {
     "current", "head", "latest", "n-a", "na", "none", "null",
     "unavailable", "undefined", "unknown", "unspecified", "unversioned",
@@ -50,6 +51,13 @@ KEYS = {
 
 def valid_version(value):
     return isinstance(value, str) and TOKEN.fullmatch(value) and value.casefold() not in NON_VERSIONS
+
+
+def announcement_timestamp(value):
+    # fromisoformat normalizes overflowed offset minutes into the next hour.
+    if not isinstance(value, str) or not OFFSET.search(value):
+        raise InvalidEvidence("imprecise_time")
+    return timestamp(value)
 
 
 def candidate_id(ticker, record):
@@ -108,7 +116,7 @@ def checked_locators(store, result, request):
             and candidate_id(request.ticker, item) == key
         ):
             raise ValueError("locator_identity")
-        times[key] = timestamp(item["published_at"])
+        times[key] = announcement_timestamp(item["published_at"])
         if not start <= times[key] <= cutoff:
             raise ValueError("locator_time")
     return times, packet["source_response_sha256"]
@@ -177,7 +185,12 @@ def read_attempt(root, request, ticket):
 def verified_original(identifier, original, ticker, bounds, catalog_publication):
     if not isinstance(original, dict) or not valid_version(original.get("version")):
         raise InvalidEvidence("document_version")
-    document = verify({k: v for k, v in original.items() if k != "version"}, ticker, bounds)
+    document = verify(
+        {k: v for k, v in original.items() if k != "version"},
+        ticker,
+        bounds,
+        parse_time=announcement_timestamp,
+    )
     if document["kind"] != "announcement" or not document["url"].startswith(
         "https://www.sse.com.cn/disclosure/"
     ):

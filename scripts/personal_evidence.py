@@ -87,7 +87,7 @@ def checked_comparison(claim, body):
     return claim
 
 
-def verify(original, ticker, bounds):
+def verify(original, ticker, bounds, *, parse_time=timestamp):
     if type(original) is not dict or set(original) != FIELDS:
         raise InvalidEvidence("original_schema")
     ticker = symbol(ticker)
@@ -108,7 +108,7 @@ def verify(original, ticker, bounds):
     if not isinstance(original["document_id"], str) or not TOKEN.fullmatch(original["document_id"]):
         raise InvalidEvidence("document_id")
     published, available, retrieved = (
-        timestamp(original[field]) for field in ("published_at", "available_at", "retrieved_at")
+        parse_time(original[field]) for field in ("published_at", "available_at", "retrieved_at")
     )
     start, cutoff = bounds
     if not start <= published <= available <= retrieved <= cutoff:
