@@ -63,21 +63,20 @@ production recovery. These successor tools do not renew its request budget.
 
 `scripts/diagnose_public_news.py` accepts either `--replay CAPTURE_DIRECTORY` or
 the explicit future authorization flag `--authorize-one-public-get-and-save`.
-Both require `--output NEW_DIRECTORY --start YYYY-MM-DD --end YYYY-MM-DD`.
+Both require `--output NEW_DIRECTORY`, an explicit `--ticker` of `600895.SH` or
+`600919.SH`, and `--transport direct`. Supply inclusive, ordered calendar dates
+as `--start YYYY-MM-DD --end YYYY-MM-DD`. The diagnostic validates this scope
+before creating output. The standard Personal Full entry selects its ticker independently.
 Select the exit-status goal with `--acceptance-mode news-content|original-text`.
 Omitting this option preserves the legacy `original-text` behavior.
 Offline regression uses synthetic captures and replay. Live mode requires its own
 explicit authorization; neither this tool nor an offline pass grants one.
 
-The live adapter, when separately authorized, is constrained to one GET of
-`https://search-api-web.eastmoney.com/search/jsonp`, keyword `600895`, page 1,
-size 10, zero redirects/retries/details/model calls. It uses the installed SDK's
-curl transport, parameters, fixed `_` value, static SDK headers and Response.text
-decoding, with an explicit 20-second timeout and redirects disabled. Static SDK
-cookies are not operator credentials; no browser cookies or user credential store
-are consulted. Request and SDK hashes are saved, not the headers/cookies themselves.
-The real SDK parser and production private pandas binding/news acquisition route
-are executed; article links come from `code`, not a required wire `url` column.
+Authorized ordinary capture makes at most one GET to
+`https://search-api-web.eastmoney.com/search/jsonp` for the selected six-digit
+symbol. It requests page 1 with 10 results and a 15-second timeout, with zero
+redirects or retries. The retained response is limited to 1 MiB. Article pages
+are outside this diagnostic's request scope.
 
 Independent `checks` record network, HTTP, decoding/size, retention, SDK,
 production window/admission, capture-receipt writing and replay status. Each failed
@@ -219,5 +218,5 @@ Old failed evidence is never overwritten, and this repair grants no further GETs
 Example replay of an already approved capture:
 
 ```powershell
-& '.\.venv\Scripts\python.exe' -I -S -B scripts/diagnose_public_news.py --replay '<reviewed-replay-file>' --output '<new-output-directory>' --start 2026-10-05 --end 2026-10-12 --acceptance-mode news-content
+& '.\.venv\Scripts\python.exe' -I -S -B scripts/diagnose_public_news.py --replay '<reviewed-capture-directory>' --ticker 600895.SH --transport direct --output '<new-output-directory>' --start 2026-10-05 --end 2026-10-12 --acceptance-mode news-content
 ```

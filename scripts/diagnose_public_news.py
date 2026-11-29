@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import stat
 import sys
-from datetime import date
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "scripts"))
 from diagnostic_runtime import install  # noqa: E402
+from news_diagnostic_arguments import parse_arguments  # noqa: E402
 
 
 def _input_identity(info):
@@ -79,37 +78,10 @@ def _acceptance(result, mode, captured=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--replay", type=Path)
-    parser.add_argument("--ticker", choices=("600895.SH", "600919.SH"), help="explicit replay target")
-    parser.add_argument("--transport", choices=("direct",), help="recorded replay transport")
-    parser.add_argument("--start", required=True)
-    parser.add_argument("--end", required=True)
-    parser.add_argument(
-        "--acceptance-mode", choices=("original-text", "news-content"), default="original-text",
-        help="exit-status goal for this capture/replay phase (default: original-text)",
-    )
-    parser.add_argument("--authorize-one-public-get-and-save", action="store_true")
-    args = parser.parse_args()
-    if bool(args.replay) == args.authorize_one_public_get_and_save:
-        parser.error(
-            "choose offline --replay or explicitly authorized one GET with public-response retention"
-        )
+    parser, args = parse_arguments(description=__doc__)
     if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
         parser.error("use Python -I -S -B")
-    if args.replay and (args.ticker is None or args.transport is None):
-        parser.error("replay requires --ticker and --transport")
-    if not args.replay and (args.ticker is not None or args.transport is not None):
-        parser.error("--ticker and --transport apply only to replay")
     if args.replay:
-        try:
-            start, end = (date.fromisoformat(value) for value in (args.start, args.end))
-            if start.isoformat() != args.start or end.isoformat() != args.end or start > end:
-                raise ValueError
-        except ValueError:
-            parser.error("invalid date window; use ordered YYYY-MM-DD dates")
-
         from personal_full import local_path
 
         try:
@@ -150,9 +122,10 @@ def main():
                 "physical_request_limit": 1 if not args.replay else 0,
                 "redirects": 0,
                 "retries": 0,
-                "symbol": args.ticker[:6] if args.replay else "600895",
-                **({"ticker": args.ticker, "transport": args.transport,
-                    "window": {"start": args.start, "end": args.end}} if args.replay else {}),
+                "symbol": args.ticker[:6],
+                "ticker": args.ticker,
+                "transport": args.transport,
+                "window": {"start": args.start, "end": args.end},
                 "page": 1,
                 "page_size": 10,
                 "endpoint": "https://search-api-web.eastmoney.com/search/jsonp",
@@ -175,9 +148,10 @@ def main():
     else:
         from curl_cffi import requests
 
-        # Use the SDK's transport, params, fixed timestamp, static headers and
-        # Response.text decoding. The diagnostic only tightens timeout/redirects.
-        result = news_diagnostic.capture(root, get=requests.get, start=args.start, end=args.end)
+        result = news_diagnostic.capture(
+            root, get=requests.get, start=args.start, end=args.end,
+            ticker=args.ticker, transport=args.transport,
+        )
     result["guard_counts"] = counts
     result["blocked_network"] = blocked_network
     result["acceptance"] = _acceptance(result, args.acceptance_mode, captured)
