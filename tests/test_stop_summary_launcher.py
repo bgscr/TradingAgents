@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-import test_analysis_stop_summary as reader_tests
+from tests import test_analysis_stop_summary as reader_tests
 
 ROOT = Path(__file__).absolute().parents[1]
 

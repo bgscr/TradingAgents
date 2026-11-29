@@ -6,7 +6,7 @@ import pytest
 
 from scripts import update_bank_identity as entry
 from tests.test_bank_identity_acquisition import TOKEN, Time, authority
-from tests.test_bank_identity_diagnostic_entry import entry_context
+from tests.test_bank_identity_diagnostic_entry import entry_context, run_case_in_entry_interpreter
 from tests.test_bank_identity_snapshot import source_layout
 from tradingagents.dataflows import bank_identity_acquisition as acquire
 
@@ -190,7 +190,9 @@ def test_exact_capture_stops_once_and_retains_safe_primary(tmp_path, monkeypatch
     assert_safe([json.loads(path.read_bytes()) for path in root.iterdir()])
 
 
-def test_exact_cli_prints_safe_error_codes_and_returns_failure(tmp_path, monkeypatch, capsys):
+def test_exact_cli_prints_safe_error_codes_and_returns_failure(request, tmp_path, monkeypatch, capsys):
+    if run_case_in_entry_interpreter(request):
+        return
     source, _, _ = entry_context(tmp_path, monkeypatch,
         ['--refresh-security', '600919.SH', '--use-project-env'],
         confirmation='UPDATE_BANK_IDENTITY:600919.SH')

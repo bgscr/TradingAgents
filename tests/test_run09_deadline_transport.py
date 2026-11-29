@@ -9,8 +9,8 @@ import httpx
 import pytest
 from langchain_core.messages import HumanMessage
 from openai import APITimeoutError
-from test_deepseek_high_budget import budget, client, response
 
+from tests.test_deepseek_high_budget import budget, client, response
 from tradingagents.analysis_budget import AnalysisBudget, AnalysisBudgetStopped
 from tradingagents.dataflows.market_snapshot import get_active_run_telemetry
 

@@ -12,16 +12,16 @@ import pandas as pd
 import pytest
 from langchain_core.messages import HumanMessage
 from openai import APIConnectionError
-from test_current_tushare_statements import (
+
+from tests.test_current_tushare_statements import (
     Clock,
     dispatcher,
     request,
     runtime_config,
     statement_rows,
 )
-from test_deepseek_high_budget import budget, client
-from test_tushare_financial_https import fake_connection
-
+from tests.test_deepseek_high_budget import budget, client
+from tests.test_tushare_financial_https import fake_connection
 from tradingagents import (
     financial_response_completeness as assessment,
     tushare_financial_https as financial_transport,
