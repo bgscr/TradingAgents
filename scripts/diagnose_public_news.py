@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import sys
+from datetime import date
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -102,6 +103,13 @@ def main():
     if not args.replay and (args.ticker is not None or args.transport is not None):
         parser.error("--ticker and --transport apply only to replay")
     if args.replay:
+        try:
+            start, end = (date.fromisoformat(value) for value in (args.start, args.end))
+            if start.isoformat() != args.start or end.isoformat() != args.end or start > end:
+                raise ValueError
+        except ValueError:
+            parser.error("invalid date window; use ordered YYYY-MM-DD dates")
+
         from personal_full import local_path
 
         try:

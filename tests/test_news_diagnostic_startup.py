@@ -13,14 +13,14 @@ from tests.test_news_diagnostic import synthetic_get
 SOURCE = Path(__file__).resolve().parents[1]
 
 
-def _run_cli(tmp_path, flags, replay, ticker="600895.SH"):
+def _run_cli(tmp_path, flags, replay, ticker="600895.SH", *, start="2026-10-05", end="2026-10-12"):
     # Negative cases lacking -B must not write bytecode into the source/runtime.
     cache_flags = [] if "-B" in flags else ["-X", f"pycache_prefix={tmp_path / 'bytecode'}"]
     return subprocess.run(
         [sys.executable, *flags, *cache_flags,
          str(SOURCE / "scripts/diagnose_public_news.py"),
          "--output", str(tmp_path / "output"), "--replay", str(replay),
-         "--start", "2026-10-05", "--end", "2026-10-12", "--ticker", ticker, "--transport", "direct"],
+         "--start", start, "--end", end, "--ticker", ticker, "--transport", "direct"],
         cwd=tmp_path, env=safe_environment(tmp_path), capture_output=True, text=True,
         timeout=60, check=False,
     )
@@ -138,3 +138,31 @@ def test_offline_cli_rejects_wrong_scope_or_bytes(tmp_path, change):
     assert not (tmp_path / "output/public-response.bin").exists()
     assert not (tmp_path / "output/capture.json").exists()
     assert (source / "public-response.bin").read_bytes() == original
+
+
+@pytest.mark.parametrize(("start", "end"), [
+    ("2026-02-30", "2026-03-02"),
+    ("2026-10-05", "20261012"),
+    ("2026-10-12", "2026-10-05"),
+], ids=["impossible-date", "noncanonical-end", "reversed"])
+def test_invalid_replay_window_leaves_no_output(tmp_path, start, end):
+    from tradingagents import news_diagnostic as diagnostic
+
+    source = tmp_path / "input"
+    source.mkdir()
+    captured = diagnostic.capture(
+        source, ticker="600895.SH", transport="direct", start="2026-10-05", end="2026-10-12",
+        get=synthetic_get(symbol="600895"),
+    )
+    assert captured["capture_passed"]
+    captured["window"] = {"start": start, "end": end}
+    receipt = json.dumps(captured).encode("utf-8")
+    (source / "capture.json").write_bytes(receipt)
+    body = (source / "public-response.bin").read_bytes()
+
+    result = _run_cli(tmp_path, ["-I", "-S", "-B"], source, start=start, end=end)
+    assert result.returncode == 2
+    assert "invalid date window" in result.stderr
+    assert not (tmp_path / "output").exists()
+    assert (source / "capture.json").read_bytes() == receipt
+    assert (source / "public-response.bin").read_bytes() == body
