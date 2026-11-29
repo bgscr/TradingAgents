@@ -69,12 +69,14 @@ jobs:
           }
           & $env:TA_CI_PYTHON @installArgs
       - name: Cold data-acceptance bootstrap (offline)
+        id: cold_start
         run: '& $env:TA_CI_PYTHON -I -S -B scripts/check_tushare_acceptance_startup.py'
       - name: Lint the repository
         if: matrix.os == 'windows-latest' && matrix.python-version == '3.13.7'
         run: '& $env:TA_CI_PYTHON -m ruff check .'
       - name: Run test suite
         id: tests
+        if: ${{ !cancelled() && steps.cold_start.outcome == 'success' }}
         env:
           TA_CI_POLICY_COVERAGE_DIAGNOSTICS: ${{ runner.temp }}/policy-coverage-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}/failures.jsonl
         run: |
