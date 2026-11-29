@@ -573,21 +573,29 @@ class DeepSeekChatOpenAI(NormalizedChatOpenAI):
     def uses_personal_analyst_policy(self) -> bool:
         return _DEEPSEEK_ANALYST_NON_THINKING.get() and self.model_name in _DEEPSEEK_V4_CHAT_MODELS
 
-    def _uses_personal_non_thinking(self) -> bool:
+    def _uses_personal_non_thinking(self, payload=None) -> bool:
         if self.uses_personal_analyst_policy():
             return True
         if self.model_name != "deepseek-v4-flash" or self.reasoning_effort is not None:
             return False
-        if ensure_config()["metadata"].get("langgraph_node") != "Bull Researcher":
+        node = ensure_config()["metadata"].get("langgraph_node")
+        if node == "Neutral Analyst":
+            # Only default outgoing requests. Response parsing stays compatible with explicit thinking.
+            if payload is None or any(
+                key in options for options in (payload, payload.get("extra_body") or {})
+                for key in ("thinking", "reasoning_effort")
+            ):
+                return False
+        elif node != "Bull Researcher":
             return False
         from tradingagents.agents.analysts.submission import personal_full_analysts_active
 
-        # Reserve this Bull call's existing completion budget for its visible argument.
+        # Reserve the existing completion budget for the visible argument.
         return personal_full_analysts_active()
 
     def _get_request_payload(self, input_, *, stop=None, **kwargs):
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-        non_thinking = self._uses_personal_non_thinking()
+        non_thinking = self._uses_personal_non_thinking(payload)
         if non_thinking:
             # OpenAI's SDK merges extra_body into the wire request. Copy it so
             # a bound client can keep its original policy for decision stages.

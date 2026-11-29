@@ -124,6 +124,8 @@ ROLE_MESSAGES = {
     "nontext_block": ("aggressive", [{"type": "reasoning", "reasoning": REASONING}], None),
     "chinese": ("bull", ROLE_ARGUMENT, ROLE_ARGUMENT),
     "bull_empty_length": ("bull", None, None),
+    "neutral_empty_length": ("neutral", None, None),
+    "neutral_chinese": ("neutral", ROLE_ARGUMENT, ROLE_ARGUMENT),
     "conservative_empty": ("conservative", None, None),
     "mixed_blocks": ("neutral", [{"type": "reasoning", "reasoning": REASONING},
                                  {"type": "text", "text": ROLE_ARGUMENT}], ROLE_ARGUMENT),
@@ -550,7 +552,7 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                             message["content"] = wire_content
                             if role_case == "conservative_empty":
                                 finish, completion_tokens, reasoning_tokens = "length", 41, 37
-                            elif role_case == "bull_empty_length":
+                            elif role_case in {"bull_empty_length", "neutral_empty_length"}:
                                 finish, completion_tokens, reasoning_tokens = "length", 4096, 4096
                         if role == "bull" and scenario == "synthesis_bull_length":
                             finish, message["content"], completion_tokens, reasoning_tokens = "length", None, 1024, 900
@@ -569,6 +571,10 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
             "phase": phase,
             "bull_request": any(
                 isinstance(msg.get("content"), str) and msg["content"].startswith("You are a Bull Analyst ")
+                for msg in body["messages"]
+            ),
+            "neutral_request": any(
+                isinstance(msg.get("content"), str) and msg["content"].startswith("As the Neutral Risk Analyst,")
                 for msg in body["messages"]
             ),
             "model": body["model"],
@@ -642,8 +648,8 @@ def assert_wire_policy(requests, *, full, quick, effort, limit):
     assert {request["analyst"] for request in analysts} == ANALYSTS
     assert all(request["model"] == quick and not request["has_tool_choice"] for request in analysts)
     for request in requests:
-        personal_bull = request["bull_request"] and quick == "deepseek-v4-flash" and effort is None
-        if full and (request["analyst"] or personal_bull):
+        visible_argument = (request["bull_request"] or request["neutral_request"]) and quick == "deepseek-v4-flash"
+        if full and (request["analyst"] or (visible_argument and effort is None)):
             assert request["thinking"] == {"type": "disabled"}
             assert not request["has_reasoning_effort"] and not request["replayed_reasoning"]
         else:
@@ -1263,6 +1269,15 @@ def test_personal_synthesis_requires_role_argument(case, tmp_path, monkeypatch, 
                 "role": "bull", "content_presence": "empty", "finish_reason": "length",
                 "completion_tokens": 4096, "reasoning_tokens": 4096,
             }
+    if case in {"neutral_chinese", "neutral_empty_length"}:
+        neutral, = [row for row in requests if row["neutral_request"]]
+        assert neutral["model"] == "deepseek-v4-flash" and neutral["thinking"] == {"type": "disabled"}
+        assert not neutral["has_reasoning_effort"] and neutral["max_tokens"] == 4096 and neutral["sdk_retry"] == "0"
+        if case == "neutral_empty_length":
+            assert receipt["risk_response_diagnostics"]["roles"]["neutral"] == {
+                "content_presence": "empty", "finish_reason": "length", "completion_tokens": 4096, "reasoning_tokens": 4096,
+            }
+            assert receipt["research_synthesis_role_diagnostics"] == [{"role": "neutral", "reason": "label_only"}]
     if case in {"chinese", "conservative_empty"}:
         roles = {
             risk: {"content_presence": "present", "finish_reason": "stop", "completion_tokens": 12, "reasoning_tokens": 0}
@@ -1756,8 +1771,13 @@ def test_analyst_policy_does_not_change_legacy_deepseek_or_openai_payloads():
     ("deepseek-v4-pro", None, "Bull Researcher", True),
     ("deepseek-flash", None, "Bull Researcher", True),
     ("deepseek-v4-flash", None, None, True),
+    ("deepseek-v4-flash", None, "Neutral Analyst", False),
+    ("deepseek-v4-flash", "high", "Neutral Analyst", True),
+    ("deepseek-v4-pro", None, "Neutral Analyst", True),
+    ("deepseek-v4-flash", None, "Conservative Analyst", True),
+    ("deepseek-v4-flash", None, "Aggressive Analyst", True),
 ])
-def test_bull_policy_preserves_other_payloads(model, effort, node, full):
+def test_visible_argument_policy_preserves_other_payloads(model, effort, node, full):
     from langchain_core.runnables import RunnableLambda
 
     from tradingagents.agents.analysts.submission import personal_full_prompt_scope
@@ -1769,3 +1789,21 @@ def test_bull_policy_preserves_other_payloads(model, effort, node, full):
     with personal_full_prompt_scope(full):
         actual = build.invoke("synthetic", config={"metadata": {"langgraph_node": node}})
     assert actual == before
+
+
+@pytest.mark.parametrize("overrides", [
+    {"reasoning_effort": "high"},
+    {"extra_body": {"thinking": {"type": "enabled"}}},
+    {"extra_body": {"reasoning_effort": "low"}},
+])
+def test_neutral_policy_preserves_explicit_request_options(overrides):
+    from langchain_core.runnables import RunnableLambda
+
+    from tradingagents.agents.analysts.submission import personal_full_prompt_scope
+    from tradingagents.llm_clients.openai_client import DeepSeekChatOpenAI
+
+    client = DeepSeekChatOpenAI(model="deepseek-v4-flash", max_tokens=2048, api_key="synthetic-example")
+    build = RunnableLambda(lambda text: client._get_request_payload(text, **overrides))
+    expected = build.invoke("synthetic")
+    with personal_full_prompt_scope(True):
+        assert build.invoke("synthetic", config={"metadata": {"langgraph_node": "Neutral Analyst"}}) == expected
