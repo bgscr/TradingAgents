@@ -741,6 +741,12 @@ def _read_retained(root, name):
 
 def replay(root, *, start, end, ticker, transport):
     root = Path(root)
+    return _replay(root, lambda name: _read_retained(root, name),
+                   start=start, end=end, ticker=ticker, transport=transport)
+
+
+def _replay(root, read_input, *, start, end, ticker, transport):
+    """Replay retained input using the same admission checks and a separate output root."""
     try:
         _request_symbol(ticker, start, end, transport)
     except eastmoney_news.NewsResponseError:
@@ -750,7 +756,7 @@ def replay(root, *, start, end, ticker, transport):
     result = _observation(start, end, retain=False, ticker=ticker, transport=transport)
     result["replay_kind"] = "exact_bytes"
     try:
-        captured = json.loads(_read_retained(root, "capture.json"))
+        captured = json.loads(read_input("capture.json"))
         if not isinstance(captured, dict) or captured.get("contract") != CONTRACT:
             _check(result, "replay", "failed", "unsupported_capture_contract", stage="replay")
             return _finish(result)
@@ -762,8 +768,9 @@ def replay(root, *, start, end, ticker, transport):
             return _finish(result)
         if captured.get("body_saved") is not True:
             raise ValueError("capture has no retained original")
-        body = _read_retained(root, BODY_NAME)
-        if hashlib.sha256(body).hexdigest() != captured.get("saved_body_sha256"):
+        body = read_input(BODY_NAME)
+        digest = hashlib.sha256(body).hexdigest()
+        if digest != captured.get("saved_body_sha256") or digest != captured.get("response_sha256"):
             _check(result, "replay", "failed", "retained_body_digest_mismatch", stage="replay")
             return _finish(result)
     except (OSError, ValueError, KeyError) as error:

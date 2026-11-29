@@ -30,7 +30,7 @@ def reviewed_parser(monkeypatch):
     monkeypatch.setattr(diagnostic, "PROJECTION_SDK_SHA256", TEST_PARSER_SHA256)
 
 
-def synthetic_get(*, extra=None, dates=None, mutate=None):
+def synthetic_get(*, extra=None, dates=None, mutate=None, symbol=None):
     """Code-defined public fixture, never a reconstruction of a live response."""
     def get(url, *, params, **kwargs):
         rows = [
@@ -38,7 +38,7 @@ def synthetic_get(*, extra=None, dates=None, mutate=None):
                 "date": date,
                 "mediaName": "Synthetic public fixture",
                 "code": "202610100000",
-                "title": "Synthetic title",
+                "title": f"{symbol} Synthetic title" if symbol else "Synthetic title",
                 "content": "Synthetic content",
             }
             for date in (
@@ -50,7 +50,7 @@ def synthetic_get(*, extra=None, dates=None, mutate=None):
         if mutate:
             mutate(value)
         text = params["cb"] + "(" + json.dumps(value) + ")"
-        return SimpleNamespace(status_code=200, text=text, content=text.encode(), headers={})
+        return SimpleNamespace(status_code=200, text=text, content=text.encode(), headers={}, close=lambda: None)
     return get
 
 
