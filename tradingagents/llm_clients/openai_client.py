@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import httpx
 from langchain_core.messages import AIMessage
+from langchain_core.runnables.config import ensure_config
 from langchain_openai import ChatOpenAI
 from openai import DEFAULT_MAX_RETRIES
 from pydantic import PrivateAttr
@@ -572,9 +573,21 @@ class DeepSeekChatOpenAI(NormalizedChatOpenAI):
     def uses_personal_analyst_policy(self) -> bool:
         return _DEEPSEEK_ANALYST_NON_THINKING.get() and self.model_name in _DEEPSEEK_V4_CHAT_MODELS
 
+    def _uses_personal_non_thinking(self) -> bool:
+        if self.uses_personal_analyst_policy():
+            return True
+        if self.model_name != "deepseek-v4-flash" or self.reasoning_effort is not None:
+            return False
+        if ensure_config()["metadata"].get("langgraph_node") != "Bull Researcher":
+            return False
+        from tradingagents.agents.analysts.submission import personal_full_analysts_active
+
+        # Reserve this Bull call's existing completion budget for its visible argument.
+        return personal_full_analysts_active()
+
     def _get_request_payload(self, input_, *, stop=None, **kwargs):
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-        non_thinking = self.uses_personal_analyst_policy()
+        non_thinking = self._uses_personal_non_thinking()
         if non_thinking:
             # OpenAI's SDK merges extra_body into the wire request. Copy it so
             # a bound client can keep its original policy for decision stages.
@@ -620,7 +633,7 @@ class DeepSeekChatOpenAI(NormalizedChatOpenAI):
 
     def _create_chat_result(self, response, generation_info=None):
         chat_result = super()._create_chat_result(response, generation_info)
-        if self.uses_personal_analyst_policy():
+        if self._uses_personal_non_thinking():
             return chat_result
         response_dict = (
             response

@@ -123,6 +123,7 @@ ROLE_MESSAGES = {
     "empty_block": ("bull", [{"type": "text", "text": "  "}], None),
     "nontext_block": ("aggressive", [{"type": "reasoning", "reasoning": REASONING}], None),
     "chinese": ("bull", ROLE_ARGUMENT, ROLE_ARGUMENT),
+    "bull_empty_length": ("bull", None, None),
     "conservative_empty": ("conservative", None, None),
     "mixed_blocks": ("neutral", [{"type": "reasoning", "reasoning": REASONING},
                                  {"type": "text", "text": ROLE_ARGUMENT}], ROLE_ARGUMENT),
@@ -549,6 +550,8 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                             message["content"] = wire_content
                             if role_case == "conservative_empty":
                                 finish, completion_tokens, reasoning_tokens = "length", 41, 37
+                            elif role_case == "bull_empty_length":
+                                finish, completion_tokens, reasoning_tokens = "length", 4096, 4096
                         if role == "bull" and scenario == "synthesis_bull_length":
                             finish, message["content"], completion_tokens, reasoning_tokens = "length", None, 1024, 900
                         break
@@ -564,6 +567,10 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
         observation = {
             "analyst": analyst,
             "phase": phase,
+            "bull_request": any(
+                isinstance(msg.get("content"), str) and msg["content"].startswith("You are a Bull Analyst ")
+                for msg in body["messages"]
+            ),
             "model": body["model"],
             "thinking": body.get("thinking"),
             "has_thinking": "thinking" in body,
@@ -635,7 +642,8 @@ def assert_wire_policy(requests, *, full, quick, effort, limit):
     assert {request["analyst"] for request in analysts} == ANALYSTS
     assert all(request["model"] == quick and not request["has_tool_choice"] for request in analysts)
     for request in requests:
-        if full and request["analyst"]:
+        personal_bull = request["bull_request"] and quick == "deepseek-v4-flash" and effort is None
+        if full and (request["analyst"] or personal_bull):
             assert request["thinking"] == {"type": "disabled"}
             assert not request["has_reasoning_effort"] and not request["replayed_reasoning"]
         else:
@@ -1246,6 +1254,15 @@ def test_personal_synthesis_requires_role_argument(case, tmp_path, monkeypatch, 
     assert receipt["rating_status"] == "validated_decision"
     audit = json.loads((folder / "report/decision-audit.json").read_bytes())
     assert audit["trading_decision"]["rating"] == "Hold"
+    if case in {"chinese", "bull_empty_length"}:
+        bull, = [row for row in requests if row["bull_request"]]
+        assert bull["model"] == "deepseek-v4-flash" and bull["thinking"] == {"type": "disabled"}
+        assert bull["max_tokens"] == 4096 and not bull["has_reasoning_effort"] and bull["sdk_retry"] == "0"
+        if case == "bull_empty_length":
+            assert receipt["bull_response_diagnostics"] == {
+                "role": "bull", "content_presence": "empty", "finish_reason": "length",
+                "completion_tokens": 4096, "reasoning_tokens": 4096,
+            }
     if case in {"chinese", "conservative_empty"}:
         roles = {
             risk: {"content_presence": "present", "finish_reason": "stop", "completion_tokens": 12, "reasoning_tokens": 0}
@@ -1730,3 +1747,25 @@ def test_analyst_policy_does_not_change_legacy_deepseek_or_openai_payloads():
         baseline = client._get_request_payload(messages)
         with deepseek_analyst_non_thinking():
             assert client._get_request_payload(messages) == baseline
+
+
+@pytest.mark.parametrize(("model", "effort", "node", "full"), [
+    ("deepseek-v4-flash", None, "Bull Researcher", False),
+    ("deepseek-v4-flash", None, "Bear Researcher", True),
+    ("deepseek-v4-flash", "high", "Bull Researcher", True),
+    ("deepseek-v4-pro", None, "Bull Researcher", True),
+    ("deepseek-flash", None, "Bull Researcher", True),
+    ("deepseek-v4-flash", None, None, True),
+])
+def test_bull_policy_preserves_other_payloads(model, effort, node, full):
+    from langchain_core.runnables import RunnableLambda
+
+    from tradingagents.agents.analysts.submission import personal_full_prompt_scope
+    from tradingagents.llm_clients.openai_client import DeepSeekChatOpenAI
+
+    client = DeepSeekChatOpenAI(model=model, reasoning_effort=effort, max_tokens=2048, api_key="synthetic-example")
+    build = RunnableLambda(lambda text: client._get_request_payload(text))
+    before = build.invoke("synthetic")
+    with personal_full_prompt_scope(full):
+        actual = build.invoke("synthetic", config={"metadata": {"langgraph_node": node}})
+    assert actual == before
