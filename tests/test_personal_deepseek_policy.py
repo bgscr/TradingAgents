@@ -136,6 +136,14 @@ ROLE_MESSAGES = {
     "trader_fallback_body": ("trader", "**Reasoning**:\n### 风险\n" + ROLE_ARGUMENT, ROLE_ARGUMENT),
     "trader_fallback_action": ("trader", "**Action**: Hold\n\n" + ROLE_ARGUMENT, ROLE_ARGUMENT),
     "trader_fallback_inline": ("trader", "**Action**: Hold — " + ROLE_ARGUMENT, ROLE_ARGUMENT),
+    "trader_fallback_scalar_section": (
+        "trader", "**Action**: Hold\n\n**Position Sizing**: 5%\n\n---\n\n" + ROLE_ARGUMENT, ROLE_ARGUMENT,
+    ),
+    "trader_fallback_scalar_continuation": ("trader", "**Position Sizing**: 5%\n分两次补足。", None),
+    "trader_fallback_scalar_ambiguous": ("trader", "**Position Sizing**: 5%\n\n分两次补足。", None),
+    "trader_fallback_sizing_reasoning": (
+        "trader", "Position Sizing: 分批建仓。\nReasoning: " + ROLE_ARGUMENT, ROLE_ARGUMENT,
+    ),
 }
 
 
@@ -545,6 +553,14 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                             finish, message["content"], completion_tokens, reasoning_tokens = "length", None, 1024, 900
                         break
 
+        if role_case and role_case.startswith("trader_fallback_"):
+            sizing_instructions = [
+                msg for msg in body["messages"] if "End that field with a blank line," in (msg.get("content") or "")
+            ]
+            assert len(sizing_instructions) == int(phase == "trader_fallback")
+            if sizing_instructions:
+                assert "top-level Reasoning:" in sizing_instructions[0]["content"]
+                assert "--- on its own line" in sizing_instructions[0]["content"]
         observation = {
             "analyst": analyst,
             "phase": phase,
@@ -1177,6 +1193,41 @@ def assert_personal_market_outcome(receipt, folder, scenario):
     assert audit["admission_gate"]["admitted"] is True
 
 
+@pytest.mark.parametrize(("text", "usable"), [
+    ("Position Sizing: 0.05\r\n\r\n---\r\n\r\n2024年息差收窄。", True),
+    ("Position Sizing: 5%\n\n---\n\n“息差收窄”只是一种可能。", True),
+    ("Position Sizing: 5%\n\n----\n\n" + ROLE_ARGUMENT, False),
+    ("Position Sizing: 5%\n\n---\n\nReasoning:", False),
+    ("Position Sizing: 5%\n\n---\n\nHold。", False),
+    ("Position Sizing: 5%\n\n---\n\nHold!\n\nReasoning:", False),
+    ("Position Sizing: 5%\n\n---\n\n5.0%", False),
+    ("Position Sizing: 5%\n追加一笔。\n\n---\n\n再逐步减仓。", False),
+    ("Position Sizing: 分批建仓。\n\n---\n\n再逐步减仓。", False),
+    ("Position Sizing: 5%\n---\n\n再逐步减仓。", False),  # Setext heading
+    ("Position Sizing: 5%\n\n---\n\n  再逐步减仓。", False),
+    ("Position Sizing: 5%\n\n---\n\n- 再逐步减仓。", False),
+    ("Position Sizing: 5%\n\n---\n\n1. 再逐步减仓。", False),
+])
+def test_trader_freetext_sizing_section(text, usable):
+    from tradingagents.personal_research_conclusion import _has_role_argument
+
+    assert _has_role_argument("trader", text, trader_freetext=True) is usable
+
+
+def test_sizing_instructions_limited_to_personal_full_trader():
+    from unittest.mock import Mock
+
+    from tradingagents.agents.analysts.submission import personal_full_prompt_scope
+    from tradingagents.agents.utils.structured import invoke_structured_or_freetext
+
+    prompt = [{"role": "user", "content": "synthetic"}]
+    for personal, role in ((False, "Trader"), (True, "Research Manager")):
+        plain = Mock()
+        with personal_full_prompt_scope(personal):
+            invoke_structured_or_freetext(None, plain, prompt, str, role)
+        plain.invoke.assert_called_once_with(prompt)
+
+
 @pytest.mark.parametrize("case", ROLE_MESSAGES)
 def test_personal_synthesis_requires_role_argument(case, tmp_path, monkeypatch, capsys):
     from tradingagents import default_config
@@ -1209,6 +1260,9 @@ def test_personal_synthesis_requires_role_argument(case, tmp_path, monkeypatch, 
     if role == "trader":
         assert sum(row["phase"] == "trader" for row in requests) == 1
         assert sum(row["phase"] == "trader_fallback" for row in requests) == int(case.startswith("trader_fallback_"))
+        if case.startswith("trader_fallback_"):
+            report = next((folder / "report").rglob("trader.md")).read_text(encoding="utf8")
+            assert ROLE_MESSAGES[case][1] in report
         if case in {"trader_empty_sizing", "trader_space_sizing", "trader_body_sizing"}:
             from tradingagents.agents.schemas import TraderProposal, render_trader_proposal
 

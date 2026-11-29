@@ -509,8 +509,7 @@ def invoke_structured_or_freetext(
 
     ``prompt`` is whatever the underlying LLM accepts (a string for chat
     invocations, a list of message dicts for chat models that take that
-    shape). The same value is forwarded to the free-text path so the
-    fallback sees the same input the structured call did.
+    shape). Personal Full adds a formatting instruction to the Trader fallback.
     """
     if structured_llm is not None:
         try:
@@ -527,5 +526,20 @@ def invoke_structured_or_freetext(
                 agent_name, exc,
             )
 
+    if agent_name == "Trader":
+        from tradingagents.agents.analysts.submission import personal_full_analysts_active
+
+        if personal_full_analysts_active():
+            instruction = (
+                "Put the trade argument under a top-level Reasoning: label. "
+                "For an unheaded argument, start with an optional Action: direction, then "
+                "a single Position Sizing: number or percentage. End that field with a blank line, "
+                "--- on its own line, and another blank line. The following plain paragraph is "
+                "exclusively the trade reasoning. Keep all sizing instructions in the sizing field."
+            )
+            if isinstance(prompt, (list, tuple)):
+                prompt = [*prompt, HumanMessage(content=instruction)]
+            else:
+                prompt = f"{prompt}\n\n{instruction}"
     response = plain_llm.invoke(prompt)
     return response.content

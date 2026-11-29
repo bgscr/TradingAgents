@@ -113,9 +113,22 @@ _HEADING_NAMES = "|".join(map(re.escape, sorted(_DISPLAY_HEADINGS)))
 _DISPLAY_PREFIX = re.compile(
     rf"(?:[>#]|(?:[-+]|[0-9]+[.)])\s+|(?P<heading>{_HEADING_NAMES})\s*(?:[:：]|$))\s*", re.I
 )
+# A leading scalar sizing field may be followed by a separate, unheaded
+# argument. Require a top-level Markdown thematic break with blank lines on
+# both sides. A paragraph break alone can still be part of position sizing.
+_TRADER_SIZING_HEADER = re.compile(
+    r"\A(?:[ \t]*\r?\n)*"
+    r"(?:(?:Action|\*\*Action\*\*)[ \t]*[:：][ \t]*(?:Buy|Overweight|Hold|Underweight|Sell)"
+    r"[ \t]*\r?\n(?:[ \t]*\r?\n)*)?"
+    r"(?:Position Sizing|\*\*Position Sizing\*\*)[ \t]*[:：][ \t]*[0-9]+(?:\.[0-9]+)?%?[ \t]*\r?\n"
+    r"(?:[ \t]*\r?\n)+---[ \t]*\r?\n(?:[ \t]*\r?\n)+(?![\s#>`|*_~+-]|[0-9]+[.)][ \t])", re.I,
+)
 
 
 def _has_role_argument(role, text, *, trader_freetext=False):
+    header = _TRADER_SIZING_HEADER.match(text) if trader_freetext else None
+    if header:
+        text = text[header.end():]
     narrative = True
     for line in text.splitlines():
         # Strip display markup only in this predicate. A sentence is still an
@@ -146,7 +159,10 @@ def _has_role_argument(role, text, *, trader_freetext=False):
             ):
                 offset = len(line)
                 break
-        if narrative and any(char.isalnum() for char in line[offset:]):
+        body = line[offset:]
+        if header and not any(word.casefold() not in _DIRECTION_VALUES for word in re.findall(r"[^\W\d_]+", body)):
+            continue  # A direction or a number alone supplies no argument.
+        if narrative and any(char.isalnum() for char in body):
             return True
     return False
 
