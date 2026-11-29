@@ -29,7 +29,7 @@ def bounded_page(monkeypatch):
     monkeypatch.setattr(requests.sessions.Session, "request", forbidden)
     monkeypatch.setattr(diagnostic.akshare_data.ak, "stock_news_em", forbidden)
 
-    def page(visible_symbol, *, dates=("2026-10-10 12:00:00",), metadata=None):
+    def page(visible_symbol, *, dates=("2026-10-10 12:00:00",), metadata=None, mutate=None):
         def get(url, *, params, headers, allow_redirects, timeout):
             assert not bodies
             assert url == "https://search-api-web.eastmoney.com/search/jsonp"
@@ -48,8 +48,10 @@ def bounded_page(monkeypatch):
                 }
                 for index, date in enumerate(dates)
             ]
-            payload = json.dumps({"result": {"cmsArticleWebOld": rows}, **(metadata or {})})
-            body = f"{params['cb']}({payload})".encode("utf-8")
+            payload = {"result": {"cmsArticleWebOld": rows}, **(metadata or {})}
+            if mutate is not None:
+                mutate(payload)
+            body = f"{params['cb']}({json.dumps(payload)})".encode("utf-8")
             bodies.append(body)
             return SimpleNamespace(status_code=200, content=body, headers={}, close=lambda: None)
 
@@ -237,3 +239,98 @@ def test_replay_requires_successful_source_evidence(tmp_path, verified_capture, 
     assert replay["source_capture_passed"] is passed
     assert replay["checks"]["replay"]["reason"] == ("production_replayed" if passed else "source_capture_failed")
     assert replay["acceptance_passed"] is passed
+
+
+def assert_retention_rejected(root, result, reason, marker):
+    assert result["request_count"] == 1
+    assert result["stage"] == "retention"
+    assert result["checks"]["retention"]["reason"] == reason
+    assert result["checks"]["parser"]["status"] == "not_started"
+    assert result["checks"]["production"]["reason"] == "artifact_unavailable"
+    assert not result.get("artifact_sha256")
+    assert result["body_saved"] is result["capture_passed"] is False
+    assert not (root / "public-response.bin").exists()
+    assert not (root / "public-projection.txt").exists()
+    assert marker not in (root / "capture.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mutate,reason", [
+    (lambda v: v.update(hits="SYNTHETIC-SECRET"), "invalid_public_metadata"),
+    (lambda v: v.update(success=False), "unsuccessful_envelope"),
+    (lambda v: v["result"].update(private_token="SYNTHETIC-SECRET"), "unknown_result_fields"),
+    (lambda v: v["result"]["cmsArticleWebOld"][0].update(token="SYNTHETIC-SECRET"), "unknown_or_missing_article_fields"),
+    (lambda v: v["result"]["cmsArticleWebOld"][0].pop("title"), "unknown_or_missing_article_fields"),
+    (lambda v: v["result"]["cmsArticleWebOld"][0].update(content={"secret": "SYNTHETIC-SECRET"}), "non_string_article_field"),
+    (lambda v: v["result"]["cmsArticleWebOld"][0].update(content="api_key=SYNTHETIC-SECRET"), "sensitive_article_text"),
+    (lambda v: v["result"].update(cmsArticleWebOld={}), "articles_not_list"),
+    (lambda v: v.update(result=[]), "invalid_envelope"),
+])
+def test_unrecognized_or_sensitive_response_is_never_saved(tmp_path, bounded_page, mutate, reason):
+    page, _ = bounded_page
+    result = diagnostic.capture(tmp_path, get=page("600895", mutate=mutate), **SCOPE)
+    assert_retention_rejected(tmp_path, result, reason, "SYNTHETIC-SECRET")
+
+
+@pytest.mark.parametrize("extra", [None, {"message": "unknown envelope"}], ids=["exact", "unknown-envelope"])
+@pytest.mark.parametrize("content", [
+    'Authorization: Basic SYNTHETIC-CREDENTIAL',
+    '{"Authorization": "Basic SYNTHETIC-CREDENTIAL"}',
+    "{'aUtHoRiZaTiOn' : 'Basic SYNTHETIC-CREDENTIAL'}",
+], ids=["header", "json", "single-quoted"])
+def test_authorization_markers_never_enter_retained_text(tmp_path, bounded_page, extra, content):
+    page, _ = bounded_page
+
+    def set_article_content(payload):
+        payload["result"]["cmsArticleWebOld"][0]["content"] = content
+
+    result = diagnostic.capture(tmp_path, get=page("600895", metadata=extra, mutate=set_article_content), **SCOPE)
+    reason = "unknown_envelope_fields" if extra else "sensitive_article_text"
+    assert_retention_rejected(tmp_path, result, reason, "SYNTHETIC-CREDENTIAL")
+
+
+@pytest.mark.parametrize("name,check,reason", [
+    ("public-response.bin", "retention", "body_write_failed"),
+    ("capture.json", "receipt", "capture_receipt_write_failed"),
+])
+def test_persistence_failure_does_not_overwrite_existing_evidence(tmp_path, bounded_page, name, check, reason):
+    page, bodies = bounded_page
+    path = tmp_path / name
+    previous = b"existing synthetic evidence"
+    path.write_bytes(previous)
+    result = diagnostic.capture(tmp_path, get=page("600895"), **SCOPE)
+    assert path.read_bytes() == previous
+    assert result["request_count"] == 1
+    assert result["checks"][check]["reason"] == reason
+    assert result["checks"][check]["exception_type"] == "FileExistsError"
+    assert result["capture_passed"] is False
+    if check == "retention":
+        assert result["body_saved"] is False
+        assert result["checks"]["parser"]["status"] == "not_started"
+        assert result["checks"]["production"]["reason"] == "artifact_unavailable"
+    else:
+        assert result["body_saved"] is True
+        assert result["checks"]["production"]["reason"] == "artifact_available"
+        assert (tmp_path / "public-response.bin").read_bytes() == bodies[0]
+        assert result["saved_body_sha256"] == hashlib.sha256(bodies[0]).hexdigest()
+
+
+def test_unrecognized_headers_are_not_copied_into_receipts(tmp_path, bounded_page):
+    page, bodies = bounded_page
+    base_get = page("600895")
+
+    def get(*args, **kwargs):
+        response = base_get(*args, **kwargs)
+        response.headers = {
+            "Content-Type": "application/javascript; token=SYNTHETIC-SECRET",
+            "Content-Encoding": "SYNTHETIC-SECRET",
+        }
+        return response
+
+    result = diagnostic.capture(tmp_path, get=get, **SCOPE)
+    assert result["capture_passed"] is True
+    assert result["checks"]["production"]["reason"] == "artifact_available"
+    assert (tmp_path / "public-response.bin").read_bytes() == bodies[0]
+    assert result["saved_body_sha256"] == hashlib.sha256(bodies[0]).hexdigest()
+    receipt = (tmp_path / "capture.json").read_text(encoding="utf-8")
+    assert "SYNTHETIC-SECRET" not in receipt
+    assert {"content_type", "content_encoding"}.isdisjoint(json.loads(receipt))

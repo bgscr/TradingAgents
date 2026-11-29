@@ -344,59 +344,6 @@ def test_projection_expansion_respects_replay_size_limit(tmp_path):
     assert not result["projection_saved"]
 
 
-@pytest.mark.parametrize("mutate,reason", [
-    (lambda v: v.update(hits="SYNTHETIC-SECRET"), "invalid_public_metadata"),
-    (lambda v: v.update(success=False), "unsuccessful_envelope"),
-    (lambda v: v["result"].update(private_token="SYNTHETIC-SECRET"), "unknown_result_fields"),
-    (lambda v: v["result"]["cmsArticleWebOld"][0].update(token="SYNTHETIC-SECRET"), "unknown_or_missing_article_fields"),
-    (lambda v: v["result"]["cmsArticleWebOld"][0].pop("title"), "unknown_or_missing_article_fields"),
-    (lambda v: v["result"]["cmsArticleWebOld"][0].update(content={"secret": "SYNTHETIC-SECRET"}), "non_string_article_field"),
-    (lambda v: v["result"]["cmsArticleWebOld"][0].update(content="api_key=SYNTHETIC-SECRET"), "sensitive_article_text"),
-    (lambda v: v["result"].update(cmsArticleWebOld={}), "articles_not_list"),
-    (lambda v: v.update(result=[]), "invalid_envelope"),
-])
-def test_unrecognized_or_sensitive_response_is_never_saved(tmp_path, mutate, reason):
-    from tradingagents import news_diagnostic as diagnostic
-
-    result = diagnostic.capture(
-        tmp_path, get=synthetic_get(mutate=mutate), start="2026-10-05", end="2026-10-12",
-    )
-    assert result["checks"]["retention"]["reason"] == reason
-    assert not result["body_saved"]
-    assert not result["capture_passed"]
-    assert not (tmp_path / "public-response.txt").exists()
-    assert "SYNTHETIC-SECRET" not in (tmp_path / "capture.json").read_text()
-
-
-@pytest.mark.parametrize("extra", [None, {"message": "unknown envelope"}], ids=["exact", "projection"])
-@pytest.mark.parametrize("content", [
-    'Authorization: Basic SYNTHETIC-CREDENTIAL',
-    '{"Authorization": "Basic SYNTHETIC-CREDENTIAL"}',
-    "{'aUtHoRiZaTiOn' : 'Basic SYNTHETIC-CREDENTIAL'}",
-], ids=["header", "json", "single-quoted"])
-def test_authorization_markers_never_enter_retained_text(tmp_path, extra, content):
-    from tradingagents import news_diagnostic as diagnostic
-
-    result = diagnostic.capture(
-        tmp_path,
-        get=synthetic_get(
-            extra=extra, dates=["2026-10-10 12:00:00"],
-            mutate=lambda value: value["result"]["cmsArticleWebOld"][0].update(content=content),
-        ),
-        start="2026-10-05", end="2026-10-12",
-    )
-    assert result["checks"]["sdk"]["status"] == "passed"
-    assert result["checks"]["production"]["status"] == "passed"
-    check = "projection" if extra else "retention"
-    assert result["checks"][check]["reason"] == "sensitive_article_text"
-    assert not result["body_saved"]
-    assert not result["projection_saved"]
-    assert not result["capture_passed"]
-    assert not (tmp_path / "public-response.txt").exists()
-    assert not (tmp_path / "public-projection.txt").exists()
-    assert "SYNTHETIC-CREDENTIAL" not in (tmp_path / "capture.json").read_text()
-
-
 def test_raw_count_is_observed_even_when_response_exceeds_requested_page_size(tmp_path):
     from tradingagents import news_diagnostic as diagnostic
 
@@ -476,23 +423,6 @@ def test_response_size_limit_is_independent_of_sdk_failure(tmp_path):
     assert not result["body_saved"]
 
 
-@pytest.mark.parametrize("name,check,reason", [
-    ("public-response.txt", "retention", "body_write_failed"),
-    ("capture.json", "receipt", "capture_receipt_write_failed"),
-])
-def test_persistence_failure_does_not_overwrite_existing_evidence(tmp_path, name, check, reason):
-    from tradingagents import news_diagnostic as diagnostic
-
-    path = tmp_path / name
-    path.write_text("existing synthetic evidence", encoding="utf-8")
-    result = diagnostic.capture(tmp_path, get=synthetic_get(), start="2026-10-05", end="2026-10-12")
-    assert path.read_text(encoding="utf-8") == "existing synthetic evidence"
-    assert result["checks"][check]["reason"] == reason
-    assert result["checks"][check]["exception_type"] == "FileExistsError"
-    assert result["checks"]["production"]["status"] == "passed"
-    assert not result["capture_passed"]
-
-
 def test_duplicate_json_keys_cannot_hide_unretained_data(tmp_path):
     from tradingagents import news_diagnostic as diagnostic
 
@@ -545,23 +475,6 @@ def test_production_filter_exception_preserves_reason(tmp_path):
     assert result["checks"]["production"]["reason"] == "date_window_exception"
     assert result["checks"]["production"]["exception_type"] == "TypeError"
     assert result["articles"]["filtered"]["count"] is None
-
-
-def test_unrecognized_headers_are_not_copied_into_receipts(tmp_path):
-    from tradingagents import news_diagnostic as diagnostic
-
-    def get(*args, **kwargs):
-        response = synthetic_get()(*args, **kwargs)
-        response.headers = {
-            "Content-Type": "application/javascript; token=SYNTHETIC-SECRET",
-            "Content-Encoding": "SYNTHETIC-SECRET",
-        }
-        return response
-
-    result = diagnostic.capture(tmp_path, get=get, start="2026-10-05", end="2026-10-12")
-    assert result["content_type"] == "application/javascript"
-    assert result["content_encoding"] == "unrecognized"
-    assert "SYNTHETIC-SECRET" not in (tmp_path / "capture.json").read_text()
 
 
 def test_news_diagnostic_replays_fixed_parser_and_production_path(tmp_path):
