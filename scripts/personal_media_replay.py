@@ -42,7 +42,8 @@ def acquisition(value, cutoff, now):
     raise ValueError("acquisition")
 
 
-def reviewed_event(item, ticker, cutoff, now):
+def project_event(item, ticker, cutoff):
+    """Project a reviewed same-session dispatch. Each consumer checks acquisition separately."""
     if (
         type(item) is not dict or set(item) != ARTICLE_FIELDS
         or item["ticker"] != ticker or ticker != "600895.SH"
@@ -61,7 +62,6 @@ def reviewed_event(item, ticker, cutoff, now):
     published = datetime.fromisoformat(clock).replace(tzinfo=cutoff.tzinfo)
     if published.date() != day or published > cutoff:
         raise ValueError("publication")
-    acquired = acquisition(item["acquired"], cutoff, now)
     body = item["body"]
     if type(body) is not str or len(body) > 160 or digest(body.encode("utf-8")) != item["body_sha256"]:
         raise ValueError("body")
@@ -72,11 +72,17 @@ def reviewed_event(item, ticker, cutoff, now):
     if event > published:
         raise ValueError("event_time")
     # This projection is the entire rendering surface. No source text/title or free-form review data.
-    document = {
+    return {
         "kind": "limit_up_touch", "event_minute": event.strftime("%H:%M"),
         "publisher": "stockstar", "url": item["url"], "body_sha256": item["body_sha256"],
-        "published_local": clock, "publication_zone": "Asia/Shanghai", "acquired": acquired,
+        "published_local": clock, "publication_zone": "Asia/Shanghai",
     }
+
+
+def reviewed_event(item, ticker, cutoff, now):
+    document = project_event(item, ticker, cutoff)
+    acquired = acquisition(item["acquired"], cutoff, now)
+    document["acquired"] = acquired
     if acquired["precision"] == "date":
         document["acquisition_date_comparison_zone"] = cutoff.tzinfo.key
     return document

@@ -24,6 +24,8 @@ py -3.13 -m venv .venv
 
 首次准备与后续分析共用总尝试和截止时间，总计最多 60 次、最长 20 分钟，并服从更小的项目预算。证券、行情、三张财报及融资使用固定 Tushare HTTPS 来源和本地账户限速。模型只使用 DeepSeek HTTPS。默认 Full 还允许在项目配置已允许 AKShare 时读取一个东方财富公开新闻搜索页，最多一次，只传股票代码，不带账户凭据，不打开文章链接，不重试。经来源、股票和时间核验的文章链接与发布时间保存在回执。面向正文的研究工具会收到 `personal_news_index_only` 缺项，标题、正文及其情绪均未验证。四个分析师之后还有多空辩论、交易员、风险团队与最终决策。证据不足时可以无评级。
 
+Personal Full 会先尝试读取本地独立审核、在当时可得的 MyAgentSearch 媒体事实，供新闻分析员写正文时引用。首期仅支持 600895.SH 盘中触及涨停事件。`-SkipAnalysisEvidence` 可独立关闭；未准备材料时研究照常进行。[本地交接和时点要求](personal-supplement-evidence.md)
+
 `-SkipNews`、`-SkipMargin`、`-SkipRatio` 可逐项关闭。例：`.\start_personal_research.ps1 -Ticker 000001.SZ -SkipNews -Run` 只使用账户数据和已有合格占比缓存。`-Basic` 显式关闭全部三项。以上选项都保留完整研究图。Basic 和跳过融资的 Full 沿用最多三次财务尝试。`-CheckOnly` 仅列出选择与核心准备状态，无法离线确认真实账户对融资端点的权限。
 
 个人数据按账户保存在 `reports/personal/.data/`，成功或已开始准备的失败运行在 `reports/personal/<run_id>/status.json` 留下结果，成功时用其中的 `report_relative_path` 找到中文报告。已明确配置原有个人 CURRENT 数据源、身份与限速库的用户可显式加 `-PreparedData` 使用已有资料，其财报仍然只读。受控历史回放继续使用原有入口。

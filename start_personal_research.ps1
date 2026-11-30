@@ -4,6 +4,7 @@ param(
     [switch] $PreparedData,
     [switch] $Basic,
     [switch] $SkipNews,
+    [switch] $SkipAnalysisEvidence,
     [switch] $ReplayArchivalMedia,
     [string] $MediaRunId,
     [string] $MediaPacketSha256,
@@ -77,6 +78,7 @@ if ($PSBoundParameters.ContainsKey('SupplementReplaySha256')) {
 if ($PSBoundParameters.ContainsKey('SupplementOriginalsSha256')) {
     $selection += @('--supplement-originals-sha256', $SupplementOriginalsSha256)
 }
+if ($SkipAnalysisEvidence) { $selection += '--skip-analysis-evidence' }
 if ($SkipNews) { $selection += '--skip-news' }
 if ($SkipMargin) { $selection += '--skip-margin' }
 if ($SkipRatio) { $selection += '--skip-ratio' }

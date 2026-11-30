@@ -99,7 +99,20 @@ try:
     from tests.test_personal_supplement_cli import snapshot
     from tests.test_personal_deepseek_policy import install_personal_deepseek_wire
     patches = pytest.MonkeyPatch()
-    install_personal_deepseek_wire(patches, Path({str(trace)!r}), "synthesis_low_risk")
+    probe = None
+    scenario = "synthesis_low_risk"
+    if os.environ.get("FIXTURE_ANALYSIS_NEWS"):
+        from tests.test_personal_preanalysis import observed_news
+        probe = observed_news
+        scenario = "unavailable_news"
+    if os.environ.get("FIXTURE_ANALYSIS_STALL"):
+        from scripts import personal_analysis_news
+        def stall(*args):
+            import time
+            time.sleep(1.5)
+            return {{"status": "missing"}}, ""
+        patches.setattr(personal_analysis_news, "_read", stall)
+    install_personal_deepseek_wire(patches, Path({str(trace)!r}), scenario, news_probe=probe)
     run = personal_graph.run
     def capture(config, ticker, day, output_root, started, **kwargs):
         receipt = run(config, ticker, day, output_root, started, **kwargs)
@@ -144,7 +157,7 @@ except BaseException:
         DEEPSEEK_API_KEY="synthetic-example",
     )
 
-    def launch(*flags, documents=None, replay=False, check_only=False, prepare=None):
+    def launch(*flags, documents=None, replay=False, check_only=False, prepare=None, return_report=False):
         # Each synthetic feed starts at the same clock time. Give each launch an empty store.
         project = tmp_path / str(next(runs))
         (project / "scripts").mkdir(parents=True)
@@ -188,6 +201,9 @@ except BaseException:
         assert sealed == {k: v for k, v in receipt.items() if k != "supplement_evidence"}
         assert snapshot(folder) == checksums
         assert json.loads((folder / "status.json").read_bytes()) == receipt
+        if return_report:
+            audit = json.loads((folder / "report/decision-audit.json").read_bytes())
+            return receipt, (folder / receipt["report_relative_path"]).read_text(encoding="utf8"), audit["trading_decision"]
         pointer = receipt.get("supplement_evidence")
         if pointer is None:
             assert not (folder / "appendices").exists()

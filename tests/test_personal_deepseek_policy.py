@@ -150,7 +150,7 @@ ROLE_MESSAGES = {
 }
 
 
-def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_trace=None, *, role_case=None):
+def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_trace=None, *, role_case=None, news_probe=None):
     """Replace only data and the HTTP send boundary, and retain selected wire fields."""
     from tradingagents.graph import trading_graph
 
@@ -283,6 +283,8 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                 )
         elif "get_news" in names:
             analyst, phase = "news", "tools"
+            if news_probe is not None:
+                news_probe(body["messages"], phase, transport_trace)
             if scenario == "unavailable_news":
                 if not tool_result:
                     finish = tool(
@@ -421,6 +423,8 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                     finish, content = "length", {"report_markdown": PARTIAL}
                 if analyst == "news" and scenario == "unavailable_news":
                     content["report_markdown"] = NO_NEWS_REPORT
+                if analyst == "news" and news_probe is not None:
+                    content["report_markdown"] += news_probe(body["messages"], phase, transport_trace)
                 if analyst == "fundamentals" and scoped:
                     wire_schema = _fundamental_wire_schema(prompt)
                     verified_statement_prompt = {

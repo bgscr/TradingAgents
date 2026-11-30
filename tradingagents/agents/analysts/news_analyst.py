@@ -5,6 +5,7 @@ from tradingagents.agents.analysts.submission import (
     build_analyst_update,
     finalize_observed_unavailable_news,
     personal_full_tool_prompt,
+    personal_news_context,
     process_analyst_response,
     render_allowed_source_ref_catalog,
     uses_personal_deepseek_analyst_policy,
@@ -25,10 +26,12 @@ def create_news_analyst(llm):
 
     def news_analyst_node(state):
         current_date = state["trade_date"]
+        reviewed_news = personal_news_context(state["company_of_interest"], current_date)
         personal_news_policy = uses_personal_deepseek_analyst_policy(llm)
         if personal_news_policy:
             result = finalize_observed_unavailable_news(
                 state["messages"], state["company_of_interest"], current_date,
+                reviewed_news=reviewed_news, finalizer=finalizer,
             )
             if result is not None:
                 return build_analyst_update(state, result, "news_report")
@@ -67,6 +70,9 @@ def create_news_analyst(llm):
             current_date,
         )
 
+        if reviewed_news:
+            system_message += "\n\n" + reviewed_news
+
         prompt = ChatPromptTemplate.from_messages(
             [
                 (
@@ -102,6 +108,7 @@ def create_news_analyst(llm):
             ticker=state["company_of_interest"],
             trade_date=current_date,
             messages=state["messages"],
+            auxiliary_context=reviewed_news,
             personal_news_policy=personal_news_policy,
         )
         return build_analyst_update(state, result, "news_report")

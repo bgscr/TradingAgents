@@ -241,6 +241,8 @@ def main(argv=None):
                                   help="SHA-256 of the independently reviewed originals for candidate discovery")
     supplement_input.add_argument("--supplement-replay-sha256",
                         help="Replay the reviewed local supplement packet with this SHA-256")
+    parser.add_argument("--skip-analysis-evidence", action="store_true",
+                        help="Skip pre-analysis reading of locally reviewed MyAgentSearch news")
     parser.add_argument("--skip-news", action="store_true")
     parser.add_argument("--skip-margin", action="store_true")
     parser.add_argument("--skip-ratio", action="store_true")
@@ -317,6 +319,7 @@ def main(argv=None):
         config = dict(
             DEFAULT_CONFIG, market_history_mode="current", data_usage_mode="personal_research"
         )
+        config["personal_analysis_evidence"] = not args.skip_analysis_evidence
         config["personal_mode"] = "basic" if args.basic else "full"
         config["personal_fetch_dc_ratio"] = args.fetch_eastmoney_ratio
         config["personal_dc_meets_minimum"] = meets_minimum
