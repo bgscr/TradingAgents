@@ -105,6 +105,11 @@ try:
     if configured_maximum is not None:
         from tradingagents import default_config
         patches.setitem(default_config.DEFAULT_CONFIG, "analysis_max_calls", int(configured_maximum))
+    fixture_symbol = os.environ.get("FIXTURE_TICKER", "600895.SH").replace(".SH", ".SS")
+    assert fixture_symbol in {{"600895.SS", "600919.SS"}}
+    if fixture_symbol == "600919.SS":
+        from tests.test_personal_bank_announcement_pair import observe_bank_statements
+        observe_bank_statements(patches, Path({str(trace)!r}))
     probe = None
     scenario = "synthesis_low_risk"
     if os.environ.get("FIXTURE_ANALYSIS_NEWS"):
@@ -141,7 +146,7 @@ try:
             return supplement(config, binding, ticker, day, receipt, *args, **kwargs)
         patches.setattr(personal_observations, "supplement", observe_supplement)
     requests = install_personal_deepseek_wire(
-        patches, Path({str(trace)!r}), scenario, news_probe=probe, news_reply=reply
+        patches, Path({str(trace)!r}), scenario, news_probe=probe, news_reply=reply, ticker=fixture_symbol
     )
     run = personal_graph.run
     def capture(config, ticker, day, output_root, started, **kwargs):
@@ -200,6 +205,7 @@ except BaseException:
         *flags,
         documents=None,
         replay=False,
+        ticker="600895.SH",
         check_only=False,
         prepare=None,
         return_report=False,
@@ -209,6 +215,7 @@ except BaseException:
     ):
         # Each synthetic feed starts at the same clock time. Give each launch an empty store.
         project = tmp_path / str(next(runs))
+        assert ticker in {"600895.SH", "600919.SH"}
         (project / "scripts").mkdir(parents=True)
         for name in ("start_personal_research.ps1", "scripts/personal_full.py"):
             shutil.copyfile(source / name, project / name)
@@ -217,7 +224,11 @@ except BaseException:
             flags += ("-SupplementReplaySha256" if replay else "-SupplementOriginalsSha256", pin)
         if prepare is not None:
             flags += prepare(project)
-        fixture_env = {**env, "TRADINGAGENTS_PROJECT_ROOT": str(project)}
+        fixture_env = {
+            **env,
+            "TRADINGAGENTS_PROJECT_ROOT": str(project),
+            "FIXTURE_TICKER": ticker,
+        }
         observation = project / "budget-observations.json"
         if session_max_calls is not None:
             assert type(session_max_calls) is int and 1 <= session_max_calls <= 60
@@ -232,7 +243,7 @@ except BaseException:
                 "-File",
                 str(project / "start_personal_research.ps1"),
                 "-Ticker",
-                "600895.SH",
+                ticker,
                 "-CheckOnly" if check_only else "-Run",
                 "-TusharePoints",
                 "2000",

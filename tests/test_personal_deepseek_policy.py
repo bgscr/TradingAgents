@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables.config import ensure_config
 
 from scripts import personal_bootstrap, personal_full
-from tests.test_current_tushare_statements import statement_rows
+from tests.test_financial_acceptance_scope import sample_rows
 from tests.test_personal_bootstrap import install_graph_boundary
 from tradingagents.agents.analysts.submission import (
     _personal_statement_prompt,
@@ -152,19 +152,20 @@ ROLE_MESSAGES = {
 
 
 def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_trace=None, *, role_case=None, news_probe=None,
-                                   news_reply="valid"):
+                                   news_reply="valid", ticker="600895.SS"):
     """Replace only data and the HTTP send boundary, and retain selected wire fields."""
     from tradingagents.graph import trading_graph
 
+    assert ticker in {"600895.SS", "600919.SS"}
     factory = trading_graph.create_llm_client
-    install_graph_boundary(monkeypatch, "600895.SS", transport_trace)
+    install_graph_boundary(monkeypatch, ticker, transport_trace)
     monkeypatch.setattr(trading_graph, "create_llm_client", factory)
     post = personal_bootstrap.post
 
     def statement_post(token, endpoint, params, fields, remaining, admit):
         response = post(token, endpoint, params, fields, remaining, admit)
         if endpoint in personal_bootstrap.FINANCE:
-            frame = statement_rows(endpoint)
+            frame = sample_rows(endpoint, ticker.replace(".SS", ".SH"))
             frame["ann_date"] = frame["f_ann_date"] = ["20230420", "20230820"]
             frame["end_date"] = ["20221231", "20230630"]
             if scenario == "fundamentals_coverage_gap" and endpoint == "cashflow":
@@ -218,8 +219,8 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
     if scenario == "unavailable_news":
         from scripts import personal_observations
 
-        def unavailable_page(ticker, day, remaining, admit):
-            assert (ticker, day) == ("600895.SS", DAY)
+        def unavailable_page(request_ticker, day, remaining, admit):
+            assert (request_ticker, day) == (ticker, DAY)
             remaining()
             admit()
             with transport_trace.open("a", encoding="utf8") as out:
@@ -269,19 +270,19 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                 finish, message["content"] = "length", PARTIAL
             elif not tool_result and scoped and scenario == "fundamentals_metadata":
                 finish = tool("get_stock_data", {
-                    "symbol": "600895.SS", "start_date": "2023-11-30", "end_date": DAY,
+                    "symbol": ticker, "start_date": "2023-11-30", "end_date": DAY,
                 })
             elif scoped and scenario == "fundamentals_metadata" and not any(
                 msg["role"] == "tool" and "## close_50_sma values" in (msg.get("content") or "")
                 for msg in body["messages"]
             ):
                 finish = tool("get_indicators", {
-                    "symbol": "600895.SS", "indicator": "close_50_sma", "curr_date": DAY,
+                    "symbol": ticker, "indicator": "close_50_sma", "curr_date": DAY,
                     "look_back_days": 20,
                 })
             elif not tool_result or scoped:
                 finish = tool(
-                    "get_verified_market_snapshot", {"symbol": "600895.SS", "curr_date": DAY}
+                    "get_verified_market_snapshot", {"symbol": ticker, "curr_date": DAY}
                 )
         elif "get_news" in names:
             analyst, phase = "news", "tools"
@@ -291,7 +292,7 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                 if not tool_result:
                     finish = tool(
                         "get_news",
-                        {"ticker": "600895.SS", "start_date": "2024-02-22", "end_date": DAY},
+                        {"ticker": ticker, "start_date": "2024-02-22", "end_date": DAY},
                     )
                 else:
                     assert any(
@@ -307,11 +308,11 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                 elif scenario != "fundamentals_missing":
                     for name in sorted(STATEMENT_TOOLS):
                         finish = tool(
-                            name, {"ticker": "600895.SS", "curr_date": DAY, "freq": "quarterly"}
+                            name, {"ticker": ticker, "curr_date": DAY, "freq": "quarterly"}
                         )
                     for name in sorted(STATEMENT_TOOLS):
                         finish = tool(
-                            name, {"ticker": "600895.SS", "curr_date": DAY, "freq": "annual"}
+                            name, {"ticker": ticker, "curr_date": DAY, "freq": "annual"}
                         )
         elif body.get("response_format") == {"type": "json_object"}:
             phase = "finalizer"
@@ -448,16 +449,16 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                             value in prompt for value in ("2022-12-31", "2023-04-20", "CNY")
                         ),
                         "quarterly": all(
-                            f"{title} data for 600895.SS (quarterly)" in prompt
+                            f"{title} data for {ticker} (quarterly)" in prompt
                             for title in ("Balance Sheet", "Income Statement")
                         ),
                         "cashflow": (
                             f"get_cashflow (quarterly) through {DAY}: empty_frame." in prompt
                             if scenario == "fundamentals_coverage_gap"
-                            else "Cash Flow data for 600895.SS (quarterly)" in prompt
+                            else f"Cash Flow data for {ticker} (quarterly)" in prompt
                         ),
                         "annual": all(
-                            f"{title} data for 600895.SS (annual)" in prompt
+                            f"{title} data for {ticker} (annual)" in prompt
                             for title in ("Balance Sheet", "Income Statement")
                         ),
                         "no_draft": "Unvalidated prose draft" not in prompt,

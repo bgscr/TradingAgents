@@ -201,6 +201,8 @@ def collect(root, request, replay_sha256, originals_sha256, check_time, *, ticke
     for identifier in ids:
         check_time()
         try:
+            if attempt and identifier not in originals:
+                raise InvalidEvidence("reviewed_original_missing")
             original = originals.get(identifier)
             record = (
                 announcement.verified_original(
@@ -231,6 +233,8 @@ def plain_text(appendix):
     ]
     if appendix["mode"] == "offline_announcement_attempt":
         lines.append("断网合成公告目录测试；本次未执行官方公告获取。")
+        if appendix.get("producer_status") == "ok":
+            lines.append(f"候选数  {appendix['candidate_count']}    已核验原文组数  {len(appendix['documents'])}")
     for doc in appendix["documents"]:
         lines.extend(
             [
@@ -243,6 +247,8 @@ def plain_text(appendix):
                 f"关联转载或版本数  {len(doc['related_captures'])}",
             ]
         )
+        if appendix["mode"] == "offline_announcement_attempt":
+            lines.append(f"版本  {doc['version']}    取得  {doc['retrieved_at']}")
     for pair in appendix["comparisons"]:
         lines.extend(["", f"{pair['status']}  {pair['event']}  {pair['metric']}"])
         lines.extend(f"{s['value']}  {s['url']}" for s in pair["sources"])

@@ -134,3 +134,15 @@ if (Test-Path -LiteralPath $testTemp) { throw 'Expected a new test directory' }
 | `body`、`body_sha256` | 审核的单句事件正文与其 UTF-8 摘要。标题、推荐、其他证券及额外文字均拒绝。输出只含结构化事件分钟、来源定位、时间和摘要。 |
 
 附录类型为 `archival-media-appendix.v1`。一份有效审核包只产生一篇结构化媒体记录。回溯材料不作为截点当时已取得的证据。可运行 `python -m unittest tests.test_personal_media_replay` 在 Windows 上用合成包验证。
+
+### 两只股票的断网验收
+
+600895.SH 的盘中媒体规则继续用于新闻分析员。600919.SH 的公告用例通过同一 PowerShell Full 入口显式选择 `-SupplementEvidence -SupplementTicket … -SupplementOriginalsSha256 …`，使用既有 v2 合成目录和独立审核包。附录在报告封存后发布。文本分别列出目录候选数和经正文、URL 或发布主体及文档 ID 去重的原文组数，并显示代表原文的版本及取得时间。有候选而无相应审核原文时，逐条记录 `reviewed_original_missing`。空目录与目录超时有独立的终态。上述数量只描述本次断网材料的可用性，正式覆盖和评级由 Full 原流程计算。
+
+运行两股断网用例需 Windows 和现有的两个开发环境。生产者工作树固定在 `2f92a4246a4ac44cc09602765650bada41989996`；公告模块的协议指纹仍按原合同校验。设置上文的 `MYAGENTSEARCH_OFFLINE_CHECKOUT` 和 `MYAGENTSEARCH_OFFLINE_PYTHON`，选择短名、空的合成临时目录，以现有 TradingAgents 测试解释器运行：
+
+```powershell
+python -B -m pytest -q -p no:cacheprovider --basetemp $testTemp tests/test_personal_bank_announcement_pair.py tests/test_personal_preanalysis.py
+```
+
+上线前仍需以实际发行人原件验证目录字段、文档版本、发布时点及其精度，独立取得原文并留存实际可得和取得时间。当前公告票据只接受断网模式，审核包也不含可供分析前选择的审核完成时间。

@@ -28,11 +28,12 @@ IDS = {
 # This is the normal producer CLI module. Install the transport guard before importing it.
 GUARDED_CLI = """
 import os, runpy, sys
+from pathlib import Path
 def offline(event, args):
     if event.startswith("socket.") or event in {"subprocess.Popen", "os.system"}:
         raise RuntimeError("unexpected external transport")
 sys.addaudithook(offline)
-sys.path.insert(0, os.getcwd())
+sys.path[:0] = [os.getcwd(), str(Path(sys.executable).parents[1] / "Lib/site-packages")]
 runpy.run_module("agent_reach.cli", run_name="__main__")
 """
 
@@ -79,19 +80,24 @@ def require_clean_commit(path, expected):
 
 @pytest.fixture
 def exporter():
+    export = offline_exporter(PRODUCER_COMMIT)
+    require_clean_commit(
+        Path(__file__).resolve().parents[1], os.environ["TRADINGAGENTS_OFFLINE_COMMIT"]
+    )
+    return export
+
+
+def offline_exporter(expected_commit):
     home = os.environ.get("MYAGENTSEARCH_OFFLINE_CHECKOUT")
     if not home:
         pytest.skip("set MYAGENTSEARCH_OFFLINE_CHECKOUT to run the two-checkout acceptance")
     checkout = Path(home).resolve(strict=True)
     python = Path(os.environ["MYAGENTSEARCH_OFFLINE_PYTHON"]).resolve(strict=True)
-    require_clean_commit(checkout, PRODUCER_COMMIT)
-    require_clean_commit(
-        Path(__file__).resolve().parents[1], os.environ["TRADINGAGENTS_OFFLINE_COMMIT"]
-    )
+    require_clean_commit(checkout, expected_commit)
     module = (checkout / "agent_reach/announcement_export.py").read_bytes().replace(b"\r\n", b"\n")
     assert sha256(module).hexdigest() == SOURCE_SHA256
 
-    def export(project, rows, *, outcome="ok", expected="ok"):
+    def export(project, rows, *, ticker="600895.SH", outcome="ok", expected="ok"):
         root = project / "reports/personal"
         root.mkdir(exist_ok=True, parents=True)
         fixture = project / "directory-fixture.json"
@@ -111,12 +117,13 @@ def exporter():
             [
                 str(python),
                 "-I",
+                "-S",
                 "-B",
                 "-c",
                 GUARDED_CLI,
                 "announcement-export",
                 "--ticker",
-                "600895.SH",
+                ticker,
                 "--session",
                 "2024-02-29",
                 "--start",
@@ -148,12 +155,12 @@ def exporter():
     return export
 
 
-def full_args(project, ticket, records):
+def full_args(project, ticket, records, *, ticker="600895.SH"):
     attempt, _ = ticket.split(".")
     packet = {
         "contract": "personal-reviewed-originals.v2",
         "attempt": attempt,
-        "ticker": "600895.SH",
+        "ticker": ticker,
         "session": "2024-02-29",
         "originals": records,
     }
