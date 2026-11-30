@@ -8,14 +8,24 @@ Personal Full 默认在进入分析图后、新闻分析员生成正文前，尝
 
 使用 `-SkipAnalysisEvidence` 可关闭分析前读取。`-SkipNews`、Basic 和 CheckOnly 都不会读取材料。分析前读取与下文的 `-SupplementEvidence` 及 `-ReplayArchivalMedia` 各自独立。这里使用已取得的本机材料，运行时不启动 MyAgentSearch、不查询网站，不向搜索服务发送研究上下文。获准的公共事实可能经原研究链路传给已配置的分析模型。
 
-相对于 `reports/personal/`，按以下顺序交接两个文件。
+v1 本地交换相对于 `reports/personal/`，按以下顺序交接两个文件。
 
 1. 在 `.myagentsearch/captures/<sha256>.json` 放置捕获包。文件名是完整文件字节的 SHA-256。顶层只含 `contract="personal-analysis-news-capture.v1"`、`reader_revision="222239c22e964170abc2f68e9db75a7416a329f4"`、`ticker`、`session` 和 `articles`。这是 TradingAgents 的本地交换格式。单篇文章使用本文末尾的媒体字段。取得时间 `acquired` 必须是带明确偏移的实际时刻，正文短句及其 UTF-8 SHA-256 只在本机复核。
 2. 审核者独立核对原文、来源、证券、显示时间、时区和取得记录，确认这些公开事实可以进入本次模型分析后，在 `.myagentsearch-reviews/<ticker>/<session>/news.json` 发布选择记录。它仅含 `contract="personal-analysis-news-review.v1"`、`ticker`（规范代码）、`session`（交易日）、`reviewed_at`（实际审核完成时刻，须含偏移）和 `packet_sha256`。捕获方只写收件目录；审核目录应由审核者控制。摘要绑定文件字节，真实性及时点仍依赖可信采集和独立审核。
 
 事件与报道必须发生在所选交易日。发布、取得、审核依次发生，审核最晚为该日上海时间 15:00，同时不得晚于运行时钟。事后消息、只有取得日期的记录、重复或多篇记录均无法进入分析输入。模型仅得到固定类型的事件、证券、时间、发布者、受限 URL 和 `MAS-<正文短句摘要>` 引用码。正文、标题、审核说明和本机路径不会进入提示词。此引用码仅供解读媒体报道。
 
-运行回执的 `analysis_evidence.status` 记录 `ready`、`missing`、`disabled` 等处理结果。`ready` 表示本地选择已通过核验，供本次图使用；实际是否到达新闻节点、是否被模型引用须另行核对。主流程最多等待 0.5 秒，并受原会话剩余时间限制。超时结果不会进入图；后台磁盘读取可能稍后结束，不能修改运行结果。失败降级不触发网络请求。要实现自动取数，下一步是在 Full 之外为现有 Reader 增加受限导出器，在实际获取时记录来源、版本和时间，完成独立审核后原子发布选择文件。历史回放包不能生成先前时点的审核记录。
+运行回执的 `analysis_evidence.status` 记录 `ready`、`missing`、`disabled` 等处理结果。`ready` 表示本地选择已通过核验，供本次图使用；实际是否到达新闻节点、是否被模型引用须另行核对。主流程最多等待 0.5 秒，并受原会话剩余时间限制。超时结果不会进入图；后台磁盘读取可能稍后结束，不能修改运行结果。失败降级不触发网络请求。
+
+### Reader 候选与独立审核的 v2 交换
+
+v2 延用同一固定收件目录和审核目录。MyAgentSearch 的 `agent_reach.media_capture.export_news` 使用 WebChannel 的请求构造器，通过调用方注入的传输接收原始 Reader 响应。当前只有断网传输经过验收。导出器在读完时读取时钟，将单篇候选独占写为 `.myagentsearch/captures/<sha256>.json`。包使用 `personal-analysis-news-capture.v2`，其中 `reader_revision` 与 `exporter_sha256` 分别绑定 Reader 模块和导出模块的 LF 规范化源码 SHA-256，`reader_response_sha256` 绑定未改写的完整响应字节。页面正文中的出版者与显示时间作为待核线索。Reader 标头的时间不能代替原文出版时间。
+
+审核者使用独立取得的原文和实际采集回执。审核记录 `personal-analysis-news-review.v2` 保留 v1 的证券、会话、审核完成时间和候选摘要，并增加闭合对象 `checked`。原文提供 `publisher`、`url`、`ticker`、`kind`、`published_local`、`publication_zone` 和 `body_sha256`（与候选同一原始短句的 UTF-8 摘要）。采集回执提供 `acquired_at`（保留含偏移的实际读完时刻）和 `reader_response_sha256`。审核者核实当时确有这份响应、确有该原文及其时间依据，并授权公开事实进入模型后，才从审核者控制的目录发布记录。部署时应在操作系统层禁止采集者写入审核目录；本地合同校验不设置账户权限。消费端要求两个 v2 版本相配，逐项比对；来源不同、同股换文或时点冲突都无法放行。直接从候选复制字段不构成独立审核。v1 保持原验收口径。
+
+要在无需填写新选项的情况下默认取数，仍需在 Full 进程之外部署获准的限额传输和发现入口，保留可信的原始响应与实际采集回执，隔离采集与审核账户权限，并让独立审核者在收盘前核对来源和发布记录。当前代码只消费按时存在的审核材料。历史回放包不能生成先前时点的审核记录。
+
+双仓断网用例在 Windows 运行，使用下文的合成夹具环境和短名测试临时目录。给测试进程设置 `MYAGENTSEARCH_OFFLINE_CHECKOUT` 为生产者功能工作树，`MYAGENTSEARCH_OFFLINE_PYTHON` 为其已有解释器；使用 TradingAgents 测试环境运行 `python -B -m pytest -q -p no:cacheprovider --basetemp $testTemp tests/test_personal_media_pair.py`。这些变量仅用于测试。
 
 ## 事后附录的使用
 

@@ -16,6 +16,12 @@ from tradingagents.report_storage import ReportStore
 
 READ_SECONDS = 0.5
 PIN = re.compile("[0-9a-f]{64}")
+# Reviewed LF-normalized source bytes, not credentials or publisher signatures.
+READER_SHA256 = "3cc2409eaf3fd87a974f873e90bfd0b668682a06baf13d76833b85224e72203b"
+EXPORTER_SHA256 = "3637698774d95dc9bc3a78c4d73e15468194e9c4a4d11023ec8bd995c915974f"
+REVIEW_FIELDS = {"contract", "ticker", "session", "reviewed_at", "packet_sha256"}
+CAPTURE_FIELDS = {"contract", "reader_revision", "ticker", "session", "articles"}
+ORIGINAL_FIELDS = ("publisher", "url", "ticker", "kind", "published_local", "publication_zone", "body_sha256")
 
 
 def _read(root, ticker, session):
@@ -28,9 +34,13 @@ def _read(root, ticker, session):
         if raw is None:
             return {"status": "missing"}, ""
         review = decode_json(raw)
-        if not (
-            type(review) is dict and set(review) == {"contract", "ticker", "session", "reviewed_at", "packet_sha256"}
-            and review["contract"] == "personal-analysis-news-review.v1" and PIN.fullmatch(review["packet_sha256"])
+        if type(review) is not dict or review.get("contract") not in (
+            "personal-analysis-news-review.v1", "personal-analysis-news-review.v2",
+        ):
+            raise ValueError("review")
+        paired = review["contract"] == "personal-analysis-news-review.v2"
+        if set(review) != (REVIEW_FIELDS | {"checked"} if paired else REVIEW_FIELDS) or not PIN.fullmatch(
+            review["packet_sha256"]
         ):
             raise ValueError("review")
         if review["ticker"] != ticker:
@@ -42,10 +52,19 @@ def _read(root, ticker, session):
         if raw is None or digest(raw) != pin:
             raise ValueError("capture")
         packet = decode_json(raw)
-    if not (
-        type(packet) is dict and set(packet) == {"contract", "reader_revision", "ticker", "session", "articles"}
-        and packet["contract"] == "personal-analysis-news-capture.v1" and packet["reader_revision"] == PRODUCER_COMMIT
-        and type(packet["articles"]) is list
+    if type(packet) is not dict or type(packet.get("articles")) is not list:
+        raise ValueError("capture")
+    if paired:
+        if not (
+            set(packet) == CAPTURE_FIELDS | {"exporter_sha256", "reader_response_sha256"}
+            and packet["contract"] == "personal-analysis-news-capture.v2"
+            and packet["reader_revision"] == READER_SHA256 and packet["exporter_sha256"] == EXPORTER_SHA256
+            and PIN.fullmatch(packet["reader_response_sha256"])
+        ):
+            raise ValueError("capture")
+    elif not (
+        set(packet) == CAPTURE_FIELDS and packet["contract"] == "personal-analysis-news-capture.v1"
+        and packet["reader_revision"] == PRODUCER_COMMIT
     ):
         raise ValueError("capture")
     if packet["ticker"] != ticker:
@@ -75,6 +94,13 @@ def _read(root, ticker, session):
     published = datetime.fromisoformat(doc["published_local"]).replace(tzinfo=cutoff.tzinfo)
     if published > retrieved:
         return {"status": "outside_window"}, ""
+    if paired:
+        # The reviewer checks the original and the collection receipt independently.
+        # Comparing the selection digest alone cannot detect a same-ticker article swap.
+        comparison = {key: article[key] for key in ORIGINAL_FIELDS}
+        comparison.update(acquired_at=acquired["value"], reader_response_sha256=packet["reader_response_sha256"])
+        if review["checked"] != comparison:
+            return {"status": "review_mismatch"}, ""
     citation = "MAS-" + doc["body_sha256"]
     fact = {
         "ticker": ticker, "session": session, "kind": doc["kind"], "event_minute": doc["event_minute"],

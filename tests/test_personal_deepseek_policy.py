@@ -1452,10 +1452,7 @@ def test_research_role_diagnostics_does_not_ascribe_unrecognized_labels():
     ]
 
 
-@pytest.mark.parametrize(
-    "variant", ["stale_ref", "duplicate_id", "pending", "malformed", "available"]
-)
-def test_news_shortcut_requires_an_exact_unavailable_tool_result(variant):
+def _news_tool_messages(variant):
     ticker = "600895.SS"
     args = {"ticker": ticker, "start_date": "2024-02-22", "end_date": DAY}
     source_ref = stable_acquisition_source_ref(
@@ -1496,11 +1493,42 @@ def test_news_shortcut_requires_an_exact_unavailable_tool_result(variant):
     ).model_dump(mode="json")
     if variant == "malformed":
         artifact[PRIVATE_FIELD] = PARTIAL
-    messages = [
+    return [
         AIMessage(content="", tool_calls=calls),
         ToolMessage(content=content, tool_call_id="news-test", name="get_news", artifact=artifact),
     ]
-    assert finalize_observed_unavailable_news(messages, ticker, DAY) is None
+
+
+@pytest.mark.parametrize("variant", ["stale_ref", "duplicate_id", "pending", "malformed", "available"])
+def test_news_shortcut_requires_an_exact_unavailable_tool_result(variant):
+    assert finalize_observed_unavailable_news(_news_tool_messages(variant), "600895.SS", DAY) is None
+
+
+def test_completed_company_news_and_reviewed_commentary_use_normal_finalizer():
+    from tradingagents.agents.analysts.submission import (
+        personal_full_prompt_scope,
+        process_analyst_response,
+    )
+    from tradingagents.evidence import AnalystEvidenceReport
+
+    ticker = "600895.SS"
+    messages = _news_tool_messages("available")
+    citation = "MAS-" + "e" * 64
+    prompts = []
+
+    class Finalizer:
+        def invoke(self, prompt):
+            prompts.append(prompt)
+            assert "Dated synthetic issuer observation." in prompt and citation in prompt
+            return AnalystEvidenceReport(report_markdown="合成定稿引用 " + citation)
+
+    with personal_full_prompt_scope(True):
+        assert finalize_observed_unavailable_news(messages, ticker, DAY, reviewed_news=citation) is None
+        output = process_analyst_response(
+            AIMessage(content="合成初稿"), finalizer=Finalizer(), analyst="news", ticker=ticker, trade_date=DAY,
+            messages=messages, auxiliary_context=citation, personal_news_policy=True,
+        )
+    assert len(prompts) == 1 and citation in output.report and not output.claims and not output.notes
 
 
 def test_financial_collection_retains_frequencies_and_excludes_unbindable_text():

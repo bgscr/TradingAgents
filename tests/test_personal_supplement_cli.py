@@ -104,7 +104,8 @@ try:
     if os.environ.get("FIXTURE_ANALYSIS_NEWS"):
         from tests.test_personal_preanalysis import observed_news
         probe = observed_news
-        scenario = "unavailable_news"
+        if os.environ["FIXTURE_ANALYSIS_NEWS"] != "ordinary-finalizer":
+            scenario = "unavailable_news"
     if os.environ.get("FIXTURE_ANALYSIS_STALL"):
         from scripts import personal_analysis_news
         def stall(*args):
