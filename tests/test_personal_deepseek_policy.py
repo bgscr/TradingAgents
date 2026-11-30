@@ -9,6 +9,7 @@ from hashlib import sha256
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.runnables.config import ensure_config
 
 from scripts import personal_bootstrap, personal_full
 from tests.test_current_tushare_statements import statement_rows
@@ -576,6 +577,7 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                 assert "top-level Reasoning:" in sizing_instructions[0]["content"]
                 assert "--- on its own line" in sizing_instructions[0]["content"]
         observation = {
+            "node": ensure_config()["metadata"].get("langgraph_node"),
             "analyst": analyst,
             "phase": phase,
             "bull_request": any(

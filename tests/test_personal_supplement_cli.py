@@ -99,6 +99,12 @@ try:
     from tests.test_personal_supplement_cli import snapshot
     from tests.test_personal_deepseek_policy import install_personal_deepseek_wire
     patches = pytest.MonkeyPatch()
+    observation_path = os.environ.get("FIXTURE_OBSERVATION_PATH")
+    observations = {{}}
+    configured_maximum = os.environ.get("FIXTURE_SESSION_MAX_CALLS")
+    if configured_maximum is not None:
+        from tradingagents import default_config
+        patches.setitem(default_config.DEFAULT_CONFIG, "analysis_max_calls", int(configured_maximum))
     probe = None
     scenario = "synthesis_low_risk"
     if os.environ.get("FIXTURE_ANALYSIS_NEWS"):
@@ -114,20 +120,41 @@ try:
             return {{"status": "missing"}}, ""
         patches.setattr(personal_analysis_news, "_read", stall)
     reply = os.environ.get("FIXTURE_NEWS_REPLY", "valid")
-    if reply == "no-budget":
+    if observation_path:
         from tradingagents.agents.analysts import news_analyst
         from tradingagents.analysis_budget import active_budget
+        from scripts import personal_observations
         shortcut = news_analyst.finalize_observed_unavailable_news
-        def with_exhausted_budget(*args, **kwargs):
+        supplement = personal_observations.supplement
+        def observe_shortcut(*args, **kwargs):
             budget = active_budget()
-            with patches.context() as scoped:
-                scoped.setattr(budget, "max_calls", budget.receipt()["admitted_attempts"])
-                return shortcut(*args, **kwargs)
-        patches.setattr(news_analyst, "finalize_observed_unavailable_news", with_exhausted_budget)
-    install_personal_deepseek_wire(patches, Path({str(trace)!r}), scenario, news_probe=probe, news_reply=reply)
+            before = budget.receipt()["admitted_attempts"]
+            result = shortcut(*args, **kwargs)
+            if result is not None:
+                observations["shortcut"] = {{
+                    "before": before, "after": budget.receipt()["admitted_attempts"], "max_calls": budget.max_calls,
+                }}
+            return result
+        patches.setattr(news_analyst, "finalize_observed_unavailable_news", observe_shortcut)
+        def observe_supplement(config, binding, ticker, day, receipt, *args, **kwargs):
+            observations["graph_attempts"] = receipt["admitted_attempts"]
+            return supplement(config, binding, ticker, day, receipt, *args, **kwargs)
+        patches.setattr(personal_observations, "supplement", observe_supplement)
+    requests = install_personal_deepseek_wire(
+        patches, Path({str(trace)!r}), scenario, news_probe=probe, news_reply=reply
+    )
     run = personal_graph.run
     def capture(config, ticker, day, output_root, started, **kwargs):
+        if observation_path:
+            preparation = kwargs["preparation"]
+            observations["prepared"] = sum(preparation.counts.values())
+            observations["session_max"] = preparation.maximum
         receipt = run(config, ticker, day, output_root, started, **kwargs)
+        if observation_path:
+            observations["model_stages"] = [(row["node"], row["phase"]) for row in requests]
+            Path(observation_path).write_text(
+                json.dumps(observations, ensure_ascii=False, sort_keys=True), encoding="utf8"
+            )
         folder = output_root / receipt["run_id"]
         assert json.loads((folder / "status.json").read_bytes()) == receipt
         Path({str(baseline)!r}).write_text(json.dumps([receipt, snapshot(folder)]), encoding="utf8")
@@ -169,7 +196,17 @@ except BaseException:
         DEEPSEEK_API_KEY="synthetic-example",
     )
 
-    def launch(*flags, documents=None, replay=False, check_only=False, prepare=None, return_report=False, return_audit=False):
+    def launch(
+        *flags,
+        documents=None,
+        replay=False,
+        check_only=False,
+        prepare=None,
+        return_report=False,
+        return_audit=False,
+        session_max_calls=None,
+        return_observation=False,
+    ):
         # Each synthetic feed starts at the same clock time. Give each launch an empty store.
         project = tmp_path / str(next(runs))
         (project / "scripts").mkdir(parents=True)
@@ -180,6 +217,13 @@ except BaseException:
             flags += ("-SupplementReplaySha256" if replay else "-SupplementOriginalsSha256", pin)
         if prepare is not None:
             flags += prepare(project)
+        fixture_env = {**env, "TRADINGAGENTS_PROJECT_ROOT": str(project)}
+        observation = project / "budget-observations.json"
+        if session_max_calls is not None:
+            assert type(session_max_calls) is int and 1 <= session_max_calls <= 60
+            fixture_env["FIXTURE_SESSION_MAX_CALLS"] = str(session_max_calls)
+        if return_observation:
+            fixture_env["FIXTURE_OBSERVATION_PATH"] = str(observation)
         proc = subprocess.run(
             [
                 pwsh,
@@ -195,7 +239,7 @@ except BaseException:
                 *flags,
             ],
             cwd=project,
-            env={**env, "TRADINGAGENTS_PROJECT_ROOT": str(project)},
+            env=fixture_env,
             capture_output=True,
             timeout=180,
         )
@@ -203,16 +247,25 @@ except BaseException:
         receipt = json.loads(proc.stdout)
         if check_only:
             return proc.returncode, receipt
-        assert receipt.get("report_written"), (
-            receipt.get("stage"),
-            receipt.get("failure_diagnostics"),
-        )
-        assert proc.returncode == (0 if receipt["outcome"] == "trading_decision" else 3)
         folder = project / "reports/personal" / receipt["run_id"]
         sealed, checksums = json.loads(baseline.read_text(encoding="utf8"))
         assert sealed == {k: v for k, v in receipt.items() if k != "supplement_evidence"}
         assert snapshot(folder) == checksums
         assert json.loads((folder / "status.json").read_bytes()) == receipt
+        if return_observation:
+            observation_value = json.loads(observation.read_bytes())
+            report = (
+                (folder / receipt["report_relative_path"]).read_text(encoding="utf8")
+                if receipt.get("report_written") else None
+            )
+            audit_path = folder / "report/decision-audit.json"
+            audit = json.loads(audit_path.read_bytes()) if audit_path.is_file() else None
+            return proc.returncode, receipt, report, audit, observation_value
+        assert receipt.get("report_written"), (
+            receipt.get("stage"),
+            receipt.get("failure_diagnostics"),
+        )
+        assert proc.returncode == (0 if receipt["outcome"] == "trading_decision" else 3)
         if return_report:
             audit = json.loads((folder / "report/decision-audit.json").read_bytes())
             return receipt, (folder / receipt["report_relative_path"]).read_text(encoding="utf8"), (

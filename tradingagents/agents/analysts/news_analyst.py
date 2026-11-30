@@ -31,7 +31,7 @@ def create_news_analyst(llm):
         if personal_news_policy:
             result = finalize_observed_unavailable_news(
                 state["messages"], state["company_of_interest"], current_date,
-                reviewed_news=reviewed_news, finalizer=finalizer,
+                reviewed_news=reviewed_news,
             )
             if result is not None:
                 return build_analyst_update(state, result, "news_report")

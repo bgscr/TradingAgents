@@ -128,7 +128,8 @@ def test_windows_citation_reaches_published_full_report(windows_full_launcher): 
         if status == "ready":
             assert receipt["analysis_evidence"]["citation"] == citation
             assert f"[{citation}]({URL})" in report and "09:31" in report
-            assert events.count("fixture-news:tools") == events.count("fixture-news:finalizer") == 1
+            assert events.count("fixture-news:tools") == 1
+            assert events.count("fixture-news:finalizer") == int(env["FIXTURE_ANALYSIS_NEWS"] == "ordinary-finalizer")
         else:
             assert citation not in report and not any(e.startswith("fixture-news:") for e in events)
         assert citation not in json.dumps(decision)
@@ -153,7 +154,95 @@ def test_windows_citation_reaches_published_full_report(windows_full_launcher): 
     run_case("ready", [article()])  # The separate normal finalizer also receives the reviewed prompt.
 
 
-def test_windows_optional_news_finalization(windows_full_launcher):  # noqa: F811
+def comparable_report(report):
+    # Separate launches mint their own run binding, audit and physical event IDs.
+    # Mask only those metadata fields and the wall times of capture/audit creation.
+    fields = {
+        "运行 ID": r"`run:[0-9a-f]{32,64}`",
+        "审计 SHA-256": r"`[0-9a-f]{64}`",
+        "配置摘要": r"`config:[0-9a-f]{64}`",
+        "请求事件 ID": r"`provider-physical-attempt=sha256:[0-9a-f]{64}`",
+        "序列标识": r"`provider-request-sequence=sha256:[0-9a-f]{64}`",
+        "审计创建时间|获取时间": r"\d{4}-\d\d-\d\dT[\d:.]+(?:Z|\+00:00)",
+    }
+    for label, value in fields.items():
+        report = re.sub(rf"(?m)^(- \*\*(?:{label}):\*\*) {value}$", r"\1", report)
+    return report
+
+
+def test_windows_reviewed_news_preserves_downstream_budget(windows_full_launcher):  # noqa: F811
+    """Calibrate both tight limits from the ordinary Full's actual admissions."""
+    launch, env, trace = windows_full_launcher
+    env["FIXTURE_ANALYSIS_NEWS"] = "1"
+    citation = "MAS-" + article()["body_sha256"]
+
+    def prepare(project):
+        write_review(project / "reports/personal", [article()])
+        return ()
+
+    def measured(reviewed, cap=None):
+        offset = trace.stat().st_size if trace.exists() else 0
+        code, receipt, report, audit, observation = launch(
+            prepare=prepare if reviewed else None, session_max_calls=cap, return_observation=True,
+        )
+        shortcut = observation["shortcut"]
+        assert shortcut["max_calls"] == observation["session_max"] - observation["prepared"]
+        assert shortcut["before"] == shortcut["after"]
+        events = trace.read_bytes()[offset:].decode().splitlines()
+        sends = [event for event in events if not event.startswith("fixture-news:")]
+        assert len(sends) == receipt["admitted_attempts"]
+        assert sends.count("model") == receipt["model_attempts"]
+        assert len(sends) - sends.count("model") == receipt["data_attempts"]
+        requests = observation["model_stages"]
+        assert len(requests) == receipt["model_attempts"]
+        assert events.count("fixture-news:tools") == int(reviewed)
+        assert receipt["analysis_evidence"]["status"] == ("ready" if reviewed else "missing")
+        if report is not None:
+            from tests.test_personal_deepseek_policy import NO_NEWS_REPORT
+            assert NO_NEWS_REPORT in report
+            sentence = f"\n\n证券之星盘中报道 09:31 触及涨停。[{citation}]({URL})"
+            assert report.count(sentence) == int(reviewed)
+            report = comparable_report(report.replace(sentence, ""))
+        if audit is not None:
+            assert citation not in json.dumps(audit["evidence_state"])
+            assert citation not in json.dumps(audit["trading_decision"])
+        formal = {key: receipt.get(key) for key in (
+            "status", "stop_reason", "stop_stage", "outcome", "report_written", "rating_status", "decision_coverage",
+            "full_data_acceptance", "verified_inputs", "news_content_verified", "research_synthesis_status",
+            "research_synthesis_reason",
+        )}
+        if audit is not None:
+            formal["decision"] = audit["trading_decision"]
+            formal["admission"] = audit["admission_gate"]
+            formal["news_evidence"] = [
+                (row["source_id"], row["outcome"], row["reason"])
+                for row in audit["evidence_state"]["acquisition_outcomes"] if row["capability"] == "get_news"
+            ]
+        print("session", observation["session_max"], "reviewed", reviewed, "prepared", observation["prepared"],
+              "at_news", shortcut["before"], "model/data", (receipt["model_attempts"], receipt["data_attempts"]),
+              "exit", code, "last_model", requests[-1], "rating", receipt["rating_status"],
+              "stop", receipt.get("stop_reason"), "report", receipt["report_written"], flush=True)
+        result = {"exit": code, "formal": formal, "sends": sends, "models": requests, "report": report}
+        return result, observation
+
+    ample, observed = measured(False)
+    prepared = observed["prepared"]
+    one_left = prepared + observed["shortcut"]["before"] + 1
+    just_enough = prepared + observed["graph_attempts"]
+    assert one_left < just_enough < observed["session_max"]
+    for cap in (one_left, just_enough):
+        ordinary, _ = measured(False, cap)
+        with_fact, _ = measured(True, cap)
+        assert with_fact == ordinary
+        if cap == one_left:
+            assert ordinary["exit"] == 1 and ordinary["formal"]["stop_reason"] == "call_limit_exceeded"
+            assert ordinary["models"][-1] == ["Fundamentals Analyst", "tools"]
+        else:
+            assert ordinary["exit"] == ample["exit"] and ordinary["formal"]["report_written"]
+            assert ordinary["models"] == ample["models"]
+
+
+def test_windows_reviewed_news_render_keeps_formal_audit(windows_full_launcher):  # noqa: F811
     from tests.test_personal_deepseek_policy import NO_NEWS_REPORT
 
     launch, env, trace = windows_full_launcher
@@ -173,17 +262,11 @@ def test_windows_optional_news_finalization(windows_full_launcher):  # noqa: F81
         assert NO_NEWS_REPORT in report and "ANALYSIS_UNAVAILABLE: The News Analyst" not in report
         assert receipt["analysis_evidence"]["status"] == ("missing" if case == "baseline" else "ready")
         assert events.count("fixture-news:tools") == int(case != "baseline")
-        if case == "valid":
-            assert f"[{citation}]({URL})" in report
-        else:
-            assert citation not in report
-        finalizers = events.count("fixture-news:finalizer")
-        assert finalizers == int(case in {"valid", "invalid", "timeout"})
+        assert (f"[{citation}]({URL})" in report) == (case != "baseline")
+        assert "fixture-news:finalizer" not in events
         side = [event["observation"] for event in receipt["analyst_output_diagnostics"]["events"]
                 if event["analyst"] == "news" and event["stage"] == "supplement"]
-        expected = {"baseline": [], "valid": ["applied"], "invalid": ["not_applied"],
-                    "timeout": ["not_applied"], "no-budget": ["budget_unavailable"]}
-        assert side == expected[case]
+        assert side == ([] if case == "baseline" else ["reviewed_fact_rendered"])
         evidence = audit["evidence_state"]
         source_id = "source=sha256:" + sha256(b"analyst.news.submission").hexdigest()
         source = next(s for s in evidence["sources"] if s["source_id"] == source_id)
@@ -199,10 +282,9 @@ def test_windows_optional_news_finalization(windows_full_launcher):  # noqa: F81
         return (formal_inputs, sorted((row["source_id"], row["capability"], row["outcome"], row["reason"]) for row in news),
                 audit["trading_decision"], audit["admission_gate"], receipt["verified_inputs"], receipt["decision_coverage"],
                 receipt["source_evidence"]["news"], receipt["full_data_acceptance"], receipt["news_content_verified"],
-                receipt["data_attempts"], receipt["model_attempts"] - finalizers)
+                receipt["data_attempts"], receipt["model_attempts"])
 
-    invalid = run("invalid")
     baseline = run("baseline")
-    assert invalid == baseline
-    for case in ("timeout", "no-budget", "valid"):
+    # Even an invalid or timing-out optional responder cannot cost a physical send.
+    for case in ("invalid", "timeout"):
         assert run(case) == baseline

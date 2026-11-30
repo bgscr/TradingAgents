@@ -882,45 +882,8 @@ def _unavailable_result(
     )
 
 
-def _optional_news_commentary(observation: ReviewedNews, gap, finalizer, messages, ticker, trade_date):
-    from tradingagents.analysis_budget import active_budget
-
-    budget = active_budget()
-    if budget is not None:
-        budget.check()  # A stopped session is terminal even if the optional call would be skipped.
-    if budget is None or budget.receipt()["admitted_attempts"] >= budget.max_calls:
-        record_output("news", "supplement", 0, {}, outcome="budget_unavailable")
-        return ""
-    if finalizer is None:
-        record_output("news", "supplement", 0, {}, outcome="not_applied")
-        return ""
-
-    prompt = _finalization_prompt(
-        analyst="news", ticker=ticker, trade_date=trade_date, draft="", messages=messages,
-        personal_news_policy=True, auxiliary_context=observation.prompt + "\n"
-        "When this observation is relevant, return only the following Markdown link in report_markdown. "
-        "Keep material_claims and evidence_notes empty. The application renders the sourced sentence.\n"
-        + observation.link,
-    )
-
-    def select(submitted):
-        report, claims, notes = _normalize_submission(submitted, "news")
-        selection = report.removeprefix(gap).strip()
-        if claims or notes or selection not in (observation.link, observation.commentary):
-            raise ValueError("invalid reviewed media selection")
-        return observation.commentary
-
-    side = invoke_required_structured(
-        finalizer, prompt, "News Analyst", validator=select, max_attempts=1, personal_validation_details=True,
-    )
-    # A transport timeout can coincide with expiry of the run's own deadline.
-    budget.check()
-    record_output("news", "supplement", 0, {}, outcome="applied" if side.value else "not_applied")
-    return side.value or ""
-
-
 def finalize_observed_unavailable_news(
-    messages: list[Any], ticker: str, trade_date: str, *, reviewed_news: ReviewedNews | None = None, finalizer: Any = None,
+    messages: list[Any], ticker: str, trade_date: str, *, reviewed_news: ReviewedNews | None = None,
 ) -> AnalystSubmissionResult | None:
     """Submit a coverage limitation only after the scoped issuer query actually returned."""
     paired = _paired_tool_turns(messages)
@@ -956,10 +919,16 @@ def finalize_observed_unavailable_news(
         "news",
     )
     record_output("news", "finalizer", 0, {}, outcome="deterministic_unavailable_news")
-    if reviewed_news:
-        commentary = _optional_news_commentary(reviewed_news, report, finalizer, messages, ticker, trade_date)
-        if commentary:
-            report += "\n\n" + commentary
+    if reviewed_news is not None:
+        from tradingagents.analysis_budget import active_budget
+
+        # No caller reserves downstream capacity for an extra model turn.
+        # The checked observation already owns its fixed sentence and citation.
+        budget = active_budget()
+        if budget is not None:
+            budget.check()
+        report += "\n\n" + reviewed_news.commentary
+        record_output("news", "supplement", 0, {}, outcome="reviewed_fact_rendered")
     return AnalystSubmissionResult(
         message=AIMessage(content=report), report=report, claims=claims, notes=notes,
         submission_source=_submission_source("news", EvidenceStatus.AVAILABLE, "observed_unavailable"),
