@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -66,12 +66,16 @@ from tradingagents.financial_observations import (
 )
 from tradingagents.run_diagnostics import record_output
 
+if TYPE_CHECKING:
+    from scripts.personal_analysis_news import ReviewedNews
+
+
 logger = logging.getLogger(__name__)
 
 _REPORT_TOOL_NAME = AnalystEvidenceReport.__name__
 _SOURCE_PREVIEW_LIMIT = 4_000
 _PERSONAL_FULL_PROMPTS = ContextVar("personal_full_analyst_prompts", default=False)
-_PERSONAL_NEWS_CONTEXT: ContextVar[tuple[str, str, str] | None] = ContextVar("personal_reviewed_news", default=None)
+_PERSONAL_NEWS_CONTEXT: ContextVar[tuple[str, str, ReviewedNews] | None] = ContextVar("personal_reviewed_news", default=None)
 _PERSONAL_EVIDENCE_GUIDANCE = {
     "market": (
         "Use one complete verified OHLCV or exact indicator row per claim, with its date and period. "
@@ -137,7 +141,7 @@ MARKET_EVIDENCE_GUIDANCE = (
 
 
 @contextmanager
-def personal_full_prompt_scope(enabled: bool, *, reviewed_news: tuple[str, str, str] | None = None):
+def personal_full_prompt_scope(enabled: bool, *, reviewed_news: tuple[str, str, ReviewedNews] | None = None):
     """Select the analyst policy inside one personal Full graph run."""
     token = _PERSONAL_FULL_PROMPTS.set(enabled)
     news_token = _PERSONAL_NEWS_CONTEXT.set(reviewed_news if enabled else None)
@@ -148,11 +152,11 @@ def personal_full_prompt_scope(enabled: bool, *, reviewed_news: tuple[str, str, 
         _PERSONAL_FULL_PROMPTS.reset(token)
 
 
-def personal_news_context(ticker: str, session: str) -> str:
+def personal_news_context(ticker: str, session: str) -> ReviewedNews | None:
     binding = _PERSONAL_NEWS_CONTEXT.get()
     if binding and binding[:2] == (ticker, session):
         return binding[2]
-    return ""
+    return None
 
 
 def personal_full_analysts_active() -> bool:
@@ -878,8 +882,45 @@ def _unavailable_result(
     )
 
 
+def _optional_news_commentary(observation: ReviewedNews, gap, finalizer, messages, ticker, trade_date):
+    from tradingagents.analysis_budget import active_budget
+
+    budget = active_budget()
+    if budget is not None:
+        budget.check()  # A stopped session is terminal even if the optional call would be skipped.
+    if budget is None or budget.receipt()["admitted_attempts"] >= budget.max_calls:
+        record_output("news", "supplement", 0, {}, outcome="budget_unavailable")
+        return ""
+    if finalizer is None:
+        record_output("news", "supplement", 0, {}, outcome="not_applied")
+        return ""
+
+    prompt = _finalization_prompt(
+        analyst="news", ticker=ticker, trade_date=trade_date, draft="", messages=messages,
+        personal_news_policy=True, auxiliary_context=observation.prompt + "\n"
+        "When this observation is relevant, return only the following Markdown link in report_markdown. "
+        "Keep material_claims and evidence_notes empty. The application renders the sourced sentence.\n"
+        + observation.link,
+    )
+
+    def select(submitted):
+        report, claims, notes = _normalize_submission(submitted, "news")
+        selection = report.removeprefix(gap).strip()
+        if claims or notes or selection not in (observation.link, observation.commentary):
+            raise ValueError("invalid reviewed media selection")
+        return observation.commentary
+
+    side = invoke_required_structured(
+        finalizer, prompt, "News Analyst", validator=select, max_attempts=1, personal_validation_details=True,
+    )
+    # A transport timeout can coincide with expiry of the run's own deadline.
+    budget.check()
+    record_output("news", "supplement", 0, {}, outcome="applied" if side.value else "not_applied")
+    return side.value or ""
+
+
 def finalize_observed_unavailable_news(
-    messages: list[Any], ticker: str, trade_date: str, *, reviewed_news: str = "", finalizer: Any = None,
+    messages: list[Any], ticker: str, trade_date: str, *, reviewed_news: ReviewedNews | None = None, finalizer: Any = None,
 ) -> AnalystSubmissionResult | None:
     """Submit a coverage limitation only after the scoped issuer query actually returned."""
     paired = _paired_tool_turns(messages)
@@ -908,14 +949,6 @@ def finalize_observed_unavailable_news(
                 issuer_unavailable = True
     if not issuer_unavailable:
         return None
-    if reviewed_news:
-        # Preserve the issuer-tool gap and let the normal structured finalizer interpret the
-        # reviewed media fact without requesting another tool or promoting it to issuer evidence.
-        return finalize_analyst_submission(
-            finalizer=finalizer, analyst="news", ticker=ticker, trade_date=trade_date,
-            messages=messages, auxiliary_context=reviewed_news, personal_news_policy=True,
-        )
-
     report, claims, notes = _normalize_submission(
         AnalystEvidenceReport(
             report_markdown="本次查询未取得可核验的发行人新闻正文。覆盖不足，无法判断期间是否发生发行人事件。",
@@ -923,6 +956,10 @@ def finalize_observed_unavailable_news(
         "news",
     )
     record_output("news", "finalizer", 0, {}, outcome="deterministic_unavailable_news")
+    if reviewed_news:
+        commentary = _optional_news_commentary(reviewed_news, report, finalizer, messages, ticker, trade_date)
+        if commentary:
+            report += "\n\n" + commentary
     return AnalystSubmissionResult(
         message=AIMessage(content=report), report=report, claims=claims, notes=notes,
         submission_source=_submission_source("news", EvidenceStatus.AVAILABLE, "observed_unavailable"),

@@ -17,9 +17,10 @@ _SINK = ContextVar('run_diagnostic_sink', default=None)
 _PERSONAL_OUTPUT_SINK = ContextVar('personal_analyst_output_sink', default=None)
 _PERSONAL_BEAR_RESPONSE = ContextVar('personal_bear_response', default=None)
 _OUTPUT_ANALYSTS = frozenset({'market', 'fundamentals', 'news', 'social', 'sentiment'})
-_OUTPUT_STAGES = frozenset({'initial_response', 'finalizer'})
+_OUTPUT_STAGES = frozenset({'initial_response', 'finalizer', 'supplement'})
 _OUTPUT_OUTCOMES = frozenset({'response', 'success', 'output_limit', 'none_parsed',
-                              'validation_error', 'transport_error', 'deterministic_unavailable_news'})
+                              'validation_error', 'transport_error', 'deterministic_unavailable_news',
+                              'budget_unavailable', 'applied', 'not_applied'})
 _LENGTH_OBSERVATIONS = frozenset({'raw_finish_reason_length', 'sdk_length_finish_reason_error'})
 _PERSONAL_OUTPUT_LIMIT = 60
 _KINDS = frozenset({'claim_validation', 'analyst_output', 'news_exception',

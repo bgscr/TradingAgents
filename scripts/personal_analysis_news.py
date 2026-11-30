@@ -4,6 +4,7 @@ import json
 import re
 import time
 from concurrent.futures import Future
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import Thread
 
@@ -22,6 +23,17 @@ EXPORTER_SHA256 = "3637698774d95dc9bc3a78c4d73e15468194e9c4a4d11023ec8bd995c9159
 REVIEW_FIELDS = {"contract", "ticker", "session", "reviewed_at", "packet_sha256"}
 CAPTURE_FIELDS = {"contract", "reader_revision", "ticker", "session", "articles"}
 ORIGINAL_FIELDS = ("publisher", "url", "ticker", "kind", "published_local", "publication_zone", "body_sha256")
+
+
+@dataclass(frozen=True)
+class ReviewedNews:
+    prompt: str
+    link: str
+    event_minute: str
+
+    @property
+    def commentary(self) -> str:
+        return f"证券之星盘中报道 {self.event_minute} 触及涨停。{self.link}"
 
 
 def _read(root, ticker, session):
@@ -115,7 +127,8 @@ def _read(root, ticker, session):
         "material_claims, evidence_notes, the authorized source-ref catalog and rating premises.\n"
         + json.dumps(fact, ensure_ascii=True, separators=(",", ":"))
     )
-    return {"status": "ready", "citation": citation, "packet_sha256": pin}, prompt
+    observation = ReviewedNews(prompt, f"[{citation}]({doc['url']})", doc["event_minute"])
+    return {"status": "ready", "citation": citation, "packet_sha256": pin}, observation
 
 
 def read_for_analysis(root, ticker, session, *, enabled, needs_news_body, deadline):

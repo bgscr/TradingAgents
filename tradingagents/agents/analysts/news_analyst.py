@@ -71,7 +71,7 @@ def create_news_analyst(llm):
         )
 
         if reviewed_news:
-            system_message += "\n\n" + reviewed_news
+            system_message += "\n\n" + reviewed_news.prompt
 
         prompt = ChatPromptTemplate.from_messages(
             [
@@ -108,7 +108,7 @@ def create_news_analyst(llm):
             ticker=state["company_of_interest"],
             trade_date=current_date,
             messages=state["messages"],
-            auxiliary_context=reviewed_news,
+            auxiliary_context=reviewed_news.prompt if reviewed_news else "",
             personal_news_policy=personal_news_policy,
         )
         return build_analyst_update(state, result, "news_report")

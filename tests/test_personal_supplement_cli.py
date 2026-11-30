@@ -113,7 +113,18 @@ try:
             time.sleep(1.5)
             return {{"status": "missing"}}, ""
         patches.setattr(personal_analysis_news, "_read", stall)
-    install_personal_deepseek_wire(patches, Path({str(trace)!r}), scenario, news_probe=probe)
+    reply = os.environ.get("FIXTURE_NEWS_REPLY", "valid")
+    if reply == "no-budget":
+        from tradingagents.agents.analysts import news_analyst
+        from tradingagents.analysis_budget import active_budget
+        shortcut = news_analyst.finalize_observed_unavailable_news
+        def with_exhausted_budget(*args, **kwargs):
+            budget = active_budget()
+            with patches.context() as scoped:
+                scoped.setattr(budget, "max_calls", budget.receipt()["admitted_attempts"])
+                return shortcut(*args, **kwargs)
+        patches.setattr(news_analyst, "finalize_observed_unavailable_news", with_exhausted_budget)
+    install_personal_deepseek_wire(patches, Path({str(trace)!r}), scenario, news_probe=probe, news_reply=reply)
     run = personal_graph.run
     def capture(config, ticker, day, output_root, started, **kwargs):
         receipt = run(config, ticker, day, output_root, started, **kwargs)
@@ -158,7 +169,7 @@ except BaseException:
         DEEPSEEK_API_KEY="synthetic-example",
     )
 
-    def launch(*flags, documents=None, replay=False, check_only=False, prepare=None, return_report=False):
+    def launch(*flags, documents=None, replay=False, check_only=False, prepare=None, return_report=False, return_audit=False):
         # Each synthetic feed starts at the same clock time. Give each launch an empty store.
         project = tmp_path / str(next(runs))
         (project / "scripts").mkdir(parents=True)
@@ -204,7 +215,9 @@ except BaseException:
         assert json.loads((folder / "status.json").read_bytes()) == receipt
         if return_report:
             audit = json.loads((folder / "report/decision-audit.json").read_bytes())
-            return receipt, (folder / receipt["report_relative_path"]).read_text(encoding="utf8"), audit["trading_decision"]
+            return receipt, (folder / receipt["report_relative_path"]).read_text(encoding="utf8"), (
+                audit if return_audit else audit["trading_decision"]
+            )
         pointer = receipt.get("supplement_evidence")
         if pointer is None:
             assert not (folder / "appendices").exists()

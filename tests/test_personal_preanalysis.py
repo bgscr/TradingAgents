@@ -70,7 +70,7 @@ def test_local_projection_and_tampering(tmp_path):
     pin = write_review(tmp_path, [article()])
     status, prompt = _read(tmp_path, TICKER, SESSION)
     assert status == {"status": "ready", "citation": "MAS-" + article()["body_sha256"], "packet_sha256": pin}
-    assert status["citation"] in prompt and SYNTHETIC_BODY not in prompt
+    assert status["citation"] in prompt.prompt and SYNTHETIC_BODY not in prompt.prompt
     capture = tmp_path / ".myagentsearch/captures" / (pin + ".json")
     capture.write_bytes(capture.read_bytes() + b" ")
     with pytest.raises(ValueError, match="capture"):
@@ -93,18 +93,20 @@ def test_unreviewable_content_does_not_enter_prompt(tmp_path, change):
 
 
 def test_review_scope_restored_and_bound_to_analyst_target():
+    from scripts.personal_analysis_news import ReviewedNews
     from tradingagents.agents.analysts.submission import (
         personal_full_prompt_scope,
         personal_news_context,
     )
 
-    with personal_full_prompt_scope(True, reviewed_news=("600895.SS", SESSION, "fixture observation")):
-        assert personal_news_context("600895.SS", SESSION) == "fixture observation"
+    observation = ReviewedNews("fixture observation", f"[fixture]({URL})", "09:31")
+    with personal_full_prompt_scope(True, reviewed_news=("600895.SS", SESSION, observation)):
+        assert personal_news_context("600895.SS", SESSION) is observation
         assert not personal_news_context("000001.SZ", SESSION)
         assert not personal_news_context("600895.SS", "2024-03-01")
         with personal_full_prompt_scope(False):
             assert not personal_news_context("600895.SS", SESSION)
-        assert personal_news_context("600895.SS", SESSION) == "fixture observation"
+        assert personal_news_context("600895.SS", SESSION) is observation
     assert not personal_news_context("600895.SS", SESSION)
 
 
@@ -146,3 +148,61 @@ def test_windows_citation_reaches_published_full_report(windows_full_launcher): 
     assert run_case("outside_window", [stale]) == baseline
     env["FIXTURE_ANALYSIS_STALL"] = "1"
     assert run_case("timeout", [article()]) == baseline
+    del env["FIXTURE_ANALYSIS_STALL"]
+    env["FIXTURE_ANALYSIS_NEWS"] = "ordinary-finalizer"
+    run_case("ready", [article()])  # The separate normal finalizer also receives the reviewed prompt.
+
+
+def test_windows_optional_news_finalization(windows_full_launcher):  # noqa: F811
+    from tests.test_personal_deepseek_policy import NO_NEWS_REPORT
+
+    launch, env, trace = windows_full_launcher
+    env["FIXTURE_ANALYSIS_NEWS"] = "1"
+    citation = "MAS-" + article()["body_sha256"]
+
+    def prepare(project):
+        write_review(project / "reports/personal", [article()])
+        return ()
+
+    def run(case):
+        env["FIXTURE_NEWS_REPLY"] = case
+        start = len(trace.read_bytes()) if trace.exists() else 0
+        receipt, report, audit = launch(prepare=None if case == "baseline" else prepare,
+                                        return_report=True, return_audit=True)
+        events = trace.read_bytes()[start:].decode().splitlines()
+        assert NO_NEWS_REPORT in report and "ANALYSIS_UNAVAILABLE: The News Analyst" not in report
+        assert receipt["analysis_evidence"]["status"] == ("missing" if case == "baseline" else "ready")
+        assert events.count("fixture-news:tools") == int(case != "baseline")
+        if case == "valid":
+            assert f"[{citation}]({URL})" in report
+        else:
+            assert citation not in report
+        finalizers = events.count("fixture-news:finalizer")
+        assert finalizers == int(case in {"valid", "invalid", "timeout"})
+        side = [event["observation"] for event in receipt["analyst_output_diagnostics"]["events"]
+                if event["analyst"] == "news" and event["stage"] == "supplement"]
+        expected = {"baseline": [], "valid": ["applied"], "invalid": ["not_applied"],
+                    "timeout": ["not_applied"], "no-budget": ["budget_unavailable"]}
+        assert side == expected[case]
+        evidence = audit["evidence_state"]
+        source_id = "source=sha256:" + sha256(b"analyst.news.submission").hexdigest()
+        source = next(s for s in evidence["sources"] if s["source_id"] == source_id)
+        assert source["required"] and source["status"] == "available"
+        news = [row for row in evidence["acquisition_outcomes"] if row["capability"] in {"get_news", "sentiment_news"}]
+        assert {row["capability"] for row in news} == {"get_news", "sentiment_news"}
+        assert all(row["outcome"] == "unavailable" and not row.get("artifact_ref") for row in news)
+        claims = [row for row in evidence["material_claims"] if row["analyst"] == "news"]
+        assert not claims and citation not in json.dumps(evidence) and citation not in json.dumps(audit["trading_decision"])
+        formal_inputs = {key: evidence[key] for key in (
+            "instrument_identity", "artifact_manifest", "material_claims", "source_facts", "claim_validations", "sources",
+        )}
+        return (formal_inputs, sorted((row["source_id"], row["capability"], row["outcome"], row["reason"]) for row in news),
+                audit["trading_decision"], audit["admission_gate"], receipt["verified_inputs"], receipt["decision_coverage"],
+                receipt["source_evidence"]["news"], receipt["full_data_acceptance"], receipt["news_content_verified"],
+                receipt["data_attempts"], receipt["model_attempts"] - finalizers)
+
+    invalid = run("invalid")
+    baseline = run("baseline")
+    assert invalid == baseline
+    for case in ("timeout", "no-budget", "valid"):
+        assert run(case) == baseline

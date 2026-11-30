@@ -17,6 +17,8 @@ v1 本地交换相对于 `reports/personal/`，按以下顺序交接两个文件
 
 运行回执的 `analysis_evidence.status` 记录 `ready`、`missing`、`disabled` 等处理结果。`ready` 表示本地选择已通过核验，供本次图使用；实际是否到达新闻节点、是否被模型引用须另行核对。主流程最多等待 0.5 秒，并受原会话剩余时间限制。超时结果不会进入图；后台磁盘读取可能稍后结束，不能修改运行结果。失败降级不触发网络请求。
 
+当本次发行人新闻工具明确返回无正文时，新闻报告始终保留原有覆盖说明。若有已审核的盘中事实和可用模型额度，新闻分析员可以在一次结构化定稿中选用它的确切原文链接。应用只追加对应的已核验短句。无预算直接跳过；无效结构、错链、额外主张、普通模型超时均保留原说明，已发生的尝试照常计数，补证不做结构修复重试。整场运行的截止和取消仍生效。可在回执 `analyst_output_diagnostics.events` 的 `news/supplement` 项区分 `applied`、`not_applied`、`budget_unavailable`。
+
 ### Reader 候选与独立审核的 v2 交换
 
 v2 延用同一固定收件目录和审核目录。MyAgentSearch 的 `agent_reach.media_capture.export_news` 使用 WebChannel 的请求构造器，通过调用方注入的传输接收原始 Reader 响应。当前只有断网传输经过验收。导出器在读完时读取时钟，将单篇候选独占写为 `.myagentsearch/captures/<sha256>.json`。包使用 `personal-analysis-news-capture.v2`，其中 `reader_revision` 与 `exporter_sha256` 分别绑定 Reader 模块和导出模块的 LF 规范化源码 SHA-256，`reader_response_sha256` 绑定未改写的完整响应字节。页面正文中的出版者与显示时间作为待核线索。Reader 标头的时间不能代替原文出版时间。

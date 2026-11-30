@@ -150,7 +150,8 @@ ROLE_MESSAGES = {
 }
 
 
-def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_trace=None, *, role_case=None, news_probe=None):
+def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_trace=None, *, role_case=None, news_probe=None,
+                                   news_reply="valid"):
     """Replace only data and the HTTP send boundary, and retain selected wire fields."""
     from tradingagents.graph import trading_graph
 
@@ -425,6 +426,10 @@ def install_personal_deepseek_wire(monkeypatch, transport_trace, scenario, wire_
                     content["report_markdown"] = NO_NEWS_REPORT
                 if analyst == "news" and news_probe is not None:
                     content["report_markdown"] += news_probe(body["messages"], phase, transport_trace)
+                    if news_reply == "invalid":
+                        content = {"report_markdown": ["synthetic malformed structure"]}
+                    elif news_reply == "timeout":
+                        raise family.ReadTimeout("synthetic transport timeout", request=request)
                 if analyst == "fundamentals" and scoped:
                     wire_schema = _fundamental_wire_schema(prompt)
                     verified_statement_prompt = {
