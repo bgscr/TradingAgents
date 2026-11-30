@@ -22,7 +22,6 @@ from scripts.personal_evidence import (
 from scripts.personal_full import local_path
 from tradingagents.dataflows.bank_identity_snapshot import decode_json
 from tradingagents.report_storage import ReportStore
-from tradingagents.terminal_contract import canonical_json_bytes
 
 RELATIVE = "appendices/supplement-evidence-v1"
 MAX_PACKET_BYTES = 256 * 1024
@@ -70,7 +69,14 @@ def discover(request, root):
     return candidate_ids(feed["candidates"]), digest(raw)
 
 
-def core_binding(store, receipt):
+def core_binding(store, receipt, *, finite_json_only=False):
+    if finite_json_only:
+        from tradingagents.dataflows.bank_identity_snapshot import (
+            json_bytes as canonical_json_bytes,
+        )
+    else:
+        from tradingagents.terminal_contract import canonical_json_bytes
+
     if not (
         receipt["run_id"] == store.root.name
         and receipt["status"] == "completed"
@@ -246,6 +252,8 @@ def plain_text(appendix):
 
 
 def publish(folder, receipt, appendix, check_time):
+    from tradingagents.terminal_contract import canonical_json_bytes
+
     rendered = plain_text(appendix)
     raw = canonical_json_bytes({**appendix, "files": {"appendix.txt": digest(rendered)}})
     expected = {"evidence.json": raw, "appendix.txt": rendered}

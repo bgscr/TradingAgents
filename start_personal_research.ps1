@@ -4,6 +4,9 @@ param(
     [switch] $PreparedData,
     [switch] $Basic,
     [switch] $SkipNews,
+    [switch] $ReplayArchivalMedia,
+    [string] $MediaRunId,
+    [string] $MediaPacketSha256,
     [switch] $SupplementEvidence,
     [ValidatePattern('^[0-9a-f]{32}\.[0-9a-f]{64}$')] [string] $SupplementTicket,
     [ValidatePattern('^[0-9a-f]{64}$')] [string] $SupplementReplaySha256,
@@ -34,6 +37,15 @@ function Assert-LocalPath([string] $Path) {
         }
     }
 }
+$mediaSelected = $ReplayArchivalMedia -or $PSBoundParameters.ContainsKey('MediaRunId') -or $PSBoundParameters.ContainsKey('MediaPacketSha256')
+if ($mediaSelected) {
+    $extra = @($PSBoundParameters.Keys | Where-Object { $_ -notin @('Ticker', 'ReplayArchivalMedia', 'MediaRunId', 'MediaPacketSha256') })
+    if (-not $ReplayArchivalMedia -or [string]::IsNullOrWhiteSpace($Ticker) -or $extra.Count -or
+        $MediaRunId -cnotmatch '\A[0-9a-f]{32}\z' -or $MediaPacketSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+        [Console]::Error.WriteLine('Archival media replay requires only a ticker, run ID and reviewed packet digest.')
+        exit 2
+    }
+}
 if ([string]::IsNullOrWhiteSpace($Ticker)) {
     $Ticker = Read-Host '沪深 A 股股票代码'
 }
@@ -50,6 +62,10 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
 $mode = if ($Run) { '--run' } else { '--check-only' }
 $entry = Join-Path $PSScriptRoot 'scripts/personal_full.py'
 Assert-LocalPath $entry
+if ($mediaSelected) {
+    & $python -I -B $entry --ticker $Ticker --replay-archival-media --media-run-id $MediaRunId --media-packet-sha256 $MediaPacketSha256
+    exit $LASTEXITCODE
+}
 $selection = @()
 if ($PreparedData) { $selection += '--prepared-data' }
 if ($Basic) { $selection += '--basic' }

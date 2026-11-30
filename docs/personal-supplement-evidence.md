@@ -84,3 +84,26 @@ if (Test-Path -LiteralPath $testTemp) { throw 'Expected a new test directory' }
 | `test_personal_candidate_exchange.py` 和 `test_personal_appendix_pilot.py` | 43 passed，27.10 秒 | 独立审核摘要、拒绝原因、预算和时间边界、原文与可读附录摘要、发布中断恢复和既有合成合同。 |
 
 本机未开启 Win32 长路径。长临时路径曾在核心决策审计创建 268 字符临时文件时失败；Windows 系统临时目录也无法通过 ReportStore 的原生目录句柄检查。以上结果使用新建的短名用户私有测试目录，沿用原来的路径和权限检查。改动涉及的 Python 文件均通过 Ruff；全库 Ruff 在其他文件报告 570 项。没有运行付费 Full、在线搜索或全库 pytest。
+
+
+## 已封存 Full 的独立媒体回放
+
+先完成 Personal Full，再由审核者在本机准备材料，独立核对发布方、原文定位、证券、来源显示的发布时间与时区依据、实际取得时间和正文短句。审核包文件放在当前项目的 `reports/personal/.media-replay/<sha256>.json`。调用者通过独立渠道确认该文件的 SHA-256（精确文件字节），摘要本身不能证明发布者签名。沿用同一入口：
+
+```powershell
+.\start_personal_research.ps1 -Ticker 600895.SH -ReplayArchivalMedia -MediaRunId $runId -MediaPacketSha256 $reviewedSha256
+```
+
+此模式只读取指定的已完成 Personal Full 和本地审核包，独立于 `-Run`、`-CheckOnly` 和公告参数。退出码 0 表示已写入新的 `appendices/archival-media-v1/evidence.json`；2 表示选择、核验或写入失败。路径相对于所选 Personal 运行目录。重复发布、已存在的目标和跨运行复用均拒绝。核心报告、评级、原回执及覆盖计数保持原值。
+
+`personal-reviewed-media.v1` 是封闭 JSON 对象，字段为 `contract`、`run_id`（Personal 运行 ID）、`report_sha256`（核心报告字节）、`audit_sha256`（审计内的规范摘要）、`ticker`（600895.SH）、`session`（交易日）及 `articles`（恰好一篇）。审核者从同一盘中事件的快讯中选一篇代表报道，再固定审核包摘要。空包或多篇均整包拒绝，即使发布或触及时刻不同。所选记录须具备：
+
+| 字段 | 约束 |
+|---|---|
+| `publisher`、`ticker`、`kind` | 固定为 `stockstar`、`600895.SH`、`limit_up_touch`。 |
+| `url` | `https://stock.stockstar.com/RB<交易日八位数字><八位数字>.shtml`，仅作原文定位，无请求或跳转。 |
+| `published_local`、`publication_zone` | 来源显示的本地时间精确到秒，格式为 `YYYY-MM-DD HH:MM:SS`；独立核实的时区须显式填写 `Asia/Shanghai`。事件和发布均须在所选交易日，事件不晚于发布，发布不晚于 15:00。 |
+| `acquired` | 仅含 `precision` 和 `value`。精确时刻用 `instant` 和带偏移的 ISO 时间；只知日期用 `date` 和 `YYYY-MM-DD`。仅接受已发生且可证实晚于截点的获取；日期级获取须晚于会话日期，且不得晚于上海当前民用日期。输出保留 `precision: date` 与原日期，另用 `acquisition_date_comparison_zone` 标明校验使用的日历；不据此补写获取时刻或来源时区。 |
+| `body`、`body_sha256` | 审核的单句事件正文与其 UTF-8 摘要。标题、推荐、其他证券及额外文字均拒绝。输出只含结构化事件分钟、来源定位、时间和摘要。 |
+
+附录类型为 `archival-media-appendix.v1`。一份有效审核包只产生一篇结构化媒体记录。回溯材料不作为截点当时已取得的证据。可运行 `python -m unittest tests.test_personal_media_replay` 在 Windows 上用合成包验证。

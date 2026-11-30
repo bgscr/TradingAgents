@@ -219,6 +219,9 @@ def main(argv=None):
     parser.add_argument("--ticker", required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-only", action="store_true")
+    mode.add_argument("--replay-archival-media", action="store_true", help="Read a pinned review for an existing sealed Full run")
+    parser.add_argument("--media-run-id")
+    parser.add_argument("--media-packet-sha256")
     mode.add_argument(
         "--run",
         action="store_true",
@@ -248,6 +251,23 @@ def main(argv=None):
         help="Locally declared account points for the optional moneyflow_dc lookup",
     )
     args = parser.parse_args(argv)
+    if args.replay_archival_media or args.media_run_id is not None or args.media_packet_sha256 is not None:
+        media_options = {"ticker", "replay_archival_media", "media_run_id", "media_packet_sha256"}
+        if (
+            not args.replay_archival_media or not args.media_run_id or not args.media_packet_sha256
+            or any(v is not None and v is not False for k, v in vars(args).items() if k not in media_options)
+        ):
+            parser.error("media replay requires only a ticker, run ID and reviewed packet digest")
+        try:
+            from scripts.personal_media_replay import replay
+
+            result = replay(ROOT / "reports" / "personal", args.ticker, args.media_run_id, args.media_packet_sha256)
+        except Exception:
+            # Parser, binding and storage details may contain private paths or source material.
+            print(json.dumps({"status": "archival_media_rejected"}))
+            return 2
+        print(json.dumps(result))
+        return 0
     if args.supplement_ticket is not None and not (
         args.supplement_evidence and not args.supplement_replay_sha256
         and re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", args.supplement_ticket)
