@@ -339,6 +339,7 @@ def personal_sources(ticker=None, day=None, news=None):
 
 
 def run(config, ticker, day, output_root, started, *, preparation=None):
+    from tradingagents.market_history.coordinator import capture_history_requests
     from tradingagents.analysis_budget import AnalysisBudgetStopped, analysis_preparation_scope
     from tradingagents.run_diagnostics import (
         personal_analyst_output_scope,
@@ -359,6 +360,7 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
     graph = state = binding = synthesis = None
     bull_response = bear_response = risk_responses = role_progress = None
     personal_full = config.get("personal_mode") == "full"
+    market_io = None
     news = None
     if preparation is not None and "news" in config.get("personal_sources", ()):
         news = PersonalNews(ticker, day, preparation, True, config["personal_public_news_allowed"])
@@ -421,6 +423,7 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
             analysis_preparation_scope(config),
             personal_sources(ticker, day, news),
             personal_analyst_output_scope() as analyst_output,
+            capture_history_requests(personal_full) as market_io,
         ):
             receipt["analyst_output_diagnostics"] = analyst_output
             if (
@@ -526,6 +529,8 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
                 "last_entered_stage": stop_stage, "category": category,
                 **(role_progress.observation if role_progress is not None else {}),
             }
+    if stop_stage == "graph_execution" and receipt.get("error") and market_io and "last" in market_io:
+        receipt["last_market_history_request"] = dict(market_io["last"])
     if bull_response is not None and bull_response.observation:
         receipt["bull_response_diagnostics"] = bull_response.observation
     if bear_response:

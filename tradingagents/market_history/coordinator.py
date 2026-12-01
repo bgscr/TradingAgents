@@ -7,11 +7,13 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum, IntEnum
 from hashlib import sha256
+from time import monotonic
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 from tradingagents.market_history.result_codec import (
@@ -42,6 +44,108 @@ _SECRET_IDENTITY_MARKERS = (
 _ACTIVE_PHYSICAL_ATTEMPT_IO_RECORDER: ContextVar[Callable[[], None] | None] = (
     ContextVar("active_physical_attempt_io_recorder", default=None)
 )
+
+
+_HISTORY_RUN = ContextVar("personal_market_history_receipt", default=None)
+_HISTORY_WORKFLOW = ContextVar("personal_market_history_workflow", default=None)
+_HISTORY_OPERATION = ContextVar("personal_market_history_operation", default=None)
+_HISTORY_OPERATIONS = frozenset({"daily", "adj_factor", "trade_cal", "suspend_d"})
+
+
+@contextmanager
+def capture_history_requests(enabled):
+    sink = {} if enabled else None
+    token = _HISTORY_RUN.set(sink)
+    flow_token = _HISTORY_WORKFLOW.set(None)
+    operation_token = _HISTORY_OPERATION.set(None)
+    try:
+        yield sink
+    finally:
+        _HISTORY_OPERATION.reset(operation_token)
+        _HISTORY_WORKFLOW.reset(flow_token)
+        _HISTORY_RUN.reset(token)
+
+
+@contextmanager
+def history_request_workflow(coordinator):
+    token = _HISTORY_WORKFLOW.set(coordinator)
+    try:
+        yield
+    finally:
+        _HISTORY_WORKFLOW.reset(token)
+
+
+def _history_frame(coordinator, name):
+    sink = _HISTORY_RUN.get()
+    if sink is None or coordinator is not _HISTORY_WORKFLOW.get():
+        return None
+    frame = {"operation": name if type(name) is str and name in _HISTORY_OPERATIONS else "unknown", "phase": "planned"}
+    sink["last"] = frame
+    return frame
+
+
+@contextmanager
+def history_request_operation(coordinator, name):
+    frame = _history_frame(coordinator, name)
+    token = _HISTORY_OPERATION.set((coordinator, frame) if frame is not None else None)
+    try:
+        yield
+    finally:
+        _HISTORY_OPERATION.reset(token)
+
+
+def history_pre_transport(coordinator):
+    current = _HISTORY_OPERATION.get()
+    if current is not None and current[0] is coordinator:
+        current[1]["phase"] = "pre_transport"
+
+
+def history_transport_entered(endpoint):
+    current = _HISTORY_OPERATION.get()
+    if current is not None and current[0] is _HISTORY_WORKFLOW.get():
+        frame = current[1]
+        if frame["phase"] == "pre_transport" and frame["operation"] == endpoint:
+            frame["phase"] = "transport_entered"
+
+
+def _history_clock():
+    try:
+        value = monotonic()
+        if type(value) is float and math.isfinite(value):
+            return value
+    except Exception:
+        pass
+    return None
+
+
+def _history_ms(value):
+    if type(value) in (int, float) and 0 <= value <= 86400:
+        return int(value * 1000)
+    return None
+
+
+@contextmanager
+def _observe_history_pacing(coordinator, seconds):
+    # Only leader pacing, never single-flight or persisted-result polling.
+    if coordinator is not _HISTORY_WORKFLOW.get() or _HISTORY_RUN.get() is None:
+        yield
+        return
+    current = _HISTORY_OPERATION.get()
+    frame = current[1] if current is not None and current[0] is coordinator else _history_frame(coordinator, None)
+    frame.pop("last_wait_planned_ms", None)
+    planned = _history_ms(seconds)
+    if planned is not None:
+        frame["last_wait_planned_ms"] = planned
+    frame.pop("last_wait_elapsed_ms", None)
+    start = _history_clock()
+    try:
+        yield
+    finally:
+        end = _history_clock()
+        if start is not None and end is not None:
+            elapsed = _history_ms(end - start)
+            if elapsed is not None:
+                frame["last_wait_elapsed_ms"] = elapsed
 
 
 def record_active_physical_attempt_io() -> None:
@@ -1244,7 +1348,8 @@ class ProviderRequestCoordinator:
                 wait_seconds = min(60.0, lease_duration.total_seconds() / 2,
                     max(0.0, (decision.cooldown_until-started_at).total_seconds()))
                 try:
-                    self._wait_or_raise_if_stopped(wait_seconds, sleep=sleep)
+                    with _observe_history_pacing(self, wait_seconds):
+                        self._wait_or_raise_if_stopped(wait_seconds, sleep=sleep)
                 except PhysicalAttemptBudgetExhausted:
                     self.cancel_queued_request(request_key=request_key,
                                                upstream_service_id=upstream_service_id)
@@ -1348,11 +1453,12 @@ class ProviderRequestCoordinator:
                     lease_duration.total_seconds() / 2,
                     (earliest_at - attempted_at).total_seconds(),
                 )
-                self._wait_or_raise_if_stopped(
-                    wait_seconds,
-                    sleep=sleep,
-                    sequence_id=sequence_id,
-                )
+                with _observe_history_pacing(self, wait_seconds):
+                    self._wait_or_raise_if_stopped(
+                        wait_seconds,
+                        sleep=sleep,
+                        sequence_id=sequence_id,
+                    )
                 attempted_at = max(
                     _as_utc(now(), label="physical-attempt time"),
                     attempted_at + timedelta(seconds=wait_seconds),

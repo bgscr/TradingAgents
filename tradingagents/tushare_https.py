@@ -86,6 +86,8 @@ def send_once(url, payload, timeout, *, coordinated_intake=False):
                     raise ValueError("unexpected_intake_transport")
                 from tradingagents.market_history.coordinator import record_active_physical_attempt_io
                 record_active_physical_attempt_io()
+            from tradingagents.market_history.coordinator import history_transport_entered
+            history_transport_entered(payload["api_name"])
             connection.request(
                 "POST", "/dataapi/" + payload["api_name"], body=body,
                 headers={"Content-Type": "application/json", "Connection": "close"},
