@@ -480,8 +480,26 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
             stop_stage = "graph_execution"
             from tradingagents.agents.analysts.submission import personal_full_prompt_scope
 
+            reviewed_news = None
+            if personal_full:
+                from scripts.personal_analysis_news import read_for_analysis
+
+                evidence, prompt = read_for_analysis(
+                    output_root, ticker, day, enabled=config.get("personal_analysis_evidence", True),
+                    needs_news_body=(
+                        "news" in config.get("personal_sources", ())
+                        and receipt.get("news_content_verified") is False
+                    ),
+                    deadline=min(
+                        config["analysis_session_monotonic_deadline"],
+                        time.monotonic() + (config["analysis_session_deadline_epoch"] - time.time()),
+                    ),
+                )
+                receipt["analysis_evidence"] = evidence
+                if prompt:
+                    reviewed_news = (ticker, day, prompt)
             with (
-                personal_full_prompt_scope(personal_full),
+                personal_full_prompt_scope(personal_full, reviewed_news=reviewed_news),
                 personal_bear_response_scope(personal_full) as bear_response,
             ):
                 state, _ = graph.propagate(ticker, day)
