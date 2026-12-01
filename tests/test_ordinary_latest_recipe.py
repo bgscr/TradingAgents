@@ -1,5 +1,6 @@
 """Run the unchanged public PowerShell scripts against a transport-free synthetic latest worker."""
 
+import io
 import json
 import os
 import runpy
@@ -10,6 +11,7 @@ import tempfile
 import unittest
 import venv
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).absolute().parents[1]
 P = runpy.run_path(str(ROOT / "scripts/propose_ordinary_latest_recipe.py"))
@@ -23,6 +25,36 @@ def write(root, name, data):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     return target
+
+
+def historical_proposal(folder):
+    """Run the real proposal against the digest-checked public parent, never live-tree inputs."""
+    release = H["RELEASE"]
+    raw = H["git"](ROOT, ["cat-file", "blob", release + ":" + H["LOCK"]])
+    write(folder, H["LOCK"], raw)
+    pins = H["public"](H["recipe"](folder))
+    names = sorted(pins)
+    query = "".join(f"{release}:{name}\n" for name in names).encode("ascii")
+    stream = io.BytesIO(H["git"](ROOT, ["cat-file", "--batch"], query))
+    for name in names:
+        header = stream.readline().split()
+        H["require"](len(header) == 3 and header[1] == b"blob", "missing_reviewed_blob")
+        data = stream.read(int(header[2]))
+        H["require"](stream.read(1) == b"\n", "invalid_batch")
+        lf = data.replace(b"\r\n", b"\n")
+        chosen = next((b for b in (data, lf, lf.replace(b"\n", b"\r\n")) if H["sha"](b) == pins[name]), None)
+        H["require"](chosen is not None, "unreviewed_parent_bytes")
+        write(folder, name, chosen)
+    H["require"](not stream.read(1), "invalid_batch")
+
+    # The added helper did not exist in the parent release. Its own review pins both source and bytes.
+    review = runpy.run_path(str(ROOT / "scripts/export_latest_source_review.py"))
+    helper = P["NEW_HELPER"]
+    data = H["git"](ROOT, ["cat-file", "blob", review["REVISION"] + ":" + helper])
+    H["require"](H["sha"](data) == review["HELPER_SHA"], "unreviewed_proposal_helper")
+    write(folder, helper, data)
+    with patch.dict(P["proposal"].__globals__, ROOT=folder):
+        return P["proposal"](), P["added_sources"]()
 
 
 def document(value):
@@ -90,12 +122,14 @@ def fixture_close():
 
 class ProposalContract(unittest.TestCase):
     def test_old_recipe_and_runtime_are_preserved_and_public_changes_are_exact(self):
-        old = H["recipe"](ROOT)
-        candidate = P["proposal"]()
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            candidate, additions = historical_proposal(parent)
+            old = H["recipe"](parent)
         old_public = H["public"](old)
         self.assertEqual(candidate["status"], "unapproved")
         self.assertEqual(
-            set(old_public) | set(P["added_sources"]()), set(candidate["public_project"])
+            set(old_public) | set(additions), set(candidate["public_project"])
         )
         self.assertEqual(len(old_public), 301)
         self.assertEqual(
@@ -124,9 +158,11 @@ class ProposalContract(unittest.TestCase):
     os.name == "nt", "requires reviewed Windows PowerShell 7 and a local project runtime"
 )
 class LatestRecipe(unittest.TestCase):
-    @staticmethod
-    def historical_inputs(key):
-        return H["public"](H["recipe"](ROOT)), H["R"]["small_file"](ROOT / key, 500000)
+    @classmethod
+    def historical_inputs(cls, key):
+        pins = H["public"](H["recipe"](cls.parent))
+        H["require"](key in pins, "public_parent_member_required")
+        return pins, H["R"]["small_file"](cls.parent / key, 500000)
 
     @classmethod
     def setUpClass(cls):
@@ -152,42 +188,20 @@ class LatestRecipe(unittest.TestCase):
 
     @classmethod
     def prepare_public(cls):
-        cls.draft = P["proposal"]()
+        cls.parent = cls.root / "public parent"
+        cls.draft, additions = historical_proposal(cls.parent)
         cls.pins = cls.draft["public_project"]
-        # Never read the historical receipt or either private original, even if locally available.
         for name, digest in cls.pins.items():
-            if name in cls.draft["proposed_additions"]:
-                data = P["added_sources"]()[name]
+            if name in additions:
+                data = additions[name]
             else:
-                data = H["R"]["small_file"](ROOT / name, 32_000_000)
-            if name in P["CHANGED"]:
-                before = cls.draft["proposed_changes"][name]["before"]
-                if name == "scripts/full_calendar_cache.py":
-                    lf = data.replace(b"\r\n", b"\n")
-                    old = next(
-                        b for b in (data, lf, lf.replace(b"\n", b"\r\n")) if H["sha"](b) == before
-                    )
-                    write(cls.root / "frozen control", name, old)
-                data = P["proposed_source"](name, data, before)
-            lf = data.replace(b"\r\n", b"\n")
-            chosen = next(
-                (b for b in (data, lf, lf.replace(b"\n", b"\r\n")) if H["sha"](b) == digest), None
-            )
-            if chosen is None and name in {
-                "tradingagents/dataflows/current_statement_cache.py",
-                "tradingagents/dataflows/current_statement_diagnostics.py",
-            }:
-                # A clean checkout after Issue #7 has the newer pair. The v1
-                # control must still exercise the pinned historical file bytes.
-                raw = H["git"](ROOT, ["cat-file", "blob", H["RELEASE"] + ":" + name])
-                lf = raw.replace(b"\r\n", b"\n")
-                chosen = next(
-                    (b for b in (raw, lf, lf.replace(b"\n", b"\r\n")) if H["sha"](b) == digest),
-                    None,
-                )
-            if chosen is None:
-                raise ValueError("use_clean_reviewed_snapshot: " + name)
-            write(cls.public, name, chosen)
+                data = H["R"]["small_file"](cls.parent / name, 32_000_000)
+                if name in P["CHANGED"]:
+                    if name == "scripts/full_calendar_cache.py":
+                        write(cls.root / "frozen control", name, data)
+                    data = P["proposed_source"](name, data, cls.draft["proposed_changes"][name]["before"])
+            H["require"](H["sha"](data) == digest, "unreviewed_proposal_postimage")
+            write(cls.public, name, data)
 
     def setUp(self):
         self.site = self.root / self._testMethodName
