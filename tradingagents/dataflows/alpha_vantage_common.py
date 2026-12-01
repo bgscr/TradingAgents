@@ -7,6 +7,7 @@ import pandas as pd
 import requests
 
 from .errors import VendorNotConfiguredError, VendorRateLimitError
+from .vendor_http import checked_get
 
 API_BASE_URL = "https://www.alphavantage.co/query"
 
@@ -87,34 +88,51 @@ def _make_api_request(function_name: str, params: dict) -> dict | str:
         # Remove entitlement if it's None or empty
         api_params.pop("entitlement", None)
 
-    response = requests.get(API_BASE_URL, params=api_params, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
+    response = checked_get(requests.get, API_BASE_URL, params=api_params, timeout=REQUEST_TIMEOUT)
 
     response_text = response.text
 
-    # Error responses are JSON; data responses are usually CSV (or data-keyed
-    # JSON). A non-JSON body is normal data.
     try:
-        response_json = json.loads(response_text)
+        payload = json.loads(response_text)
     except json.JSONDecodeError:
-        return response_text
+        payload = None
 
-    # Alpha Vantage reports problems via "Information" / "Note". Classify so a
-    # genuine rate limit and an invalid/missing key aren't conflated (#991):
-    # rate-limit phrasing is checked first because those notices also mention
-    # "API key" ("your API key ... 25 requests per day").
-    notice = response_json.get("Information") or response_json.get("Note")
-    if notice:
-        low = notice.lower()
+    if not isinstance(payload, dict):
+        # Stock and technical endpoints return CSV. A plain-text error page is
+        # not data, even when the HTTP status is 200.
+        header = response_text.lstrip().partition("\n")[0].split(",")
+        if (api_params.get("datatype") == "csv" or function_name.startswith("TIME_SERIES_")) and (
+            len(header) > 1 and header[0].strip().lower() in {"timestamp", "time", "date"}
+        ):
+            return response_text
+        raise ValueError("Alpha Vantage: invalid_response")
+
+    if any(key in payload for key in ("Error Message", "error", "error_message")):
+        raise ValueError("Alpha Vantage: provider_error")
+    if "Information" in payload or "Note" in payload:
+        notice = payload.get("Information") or payload.get("Note")
+        low = notice.lower() if isinstance(notice, str) else ""
         if any(m in low for m in ("rate limit", "requests per day", "call frequency")):
-            raise AlphaVantageRateLimitError(f"Alpha Vantage rate limit exceeded: {notice}")
+            raise AlphaVantageRateLimitError("Alpha Vantage: rate_limited")
         if any(marker in low for marker in ("premium", "subscription", "entitlement")):
-            raise AlphaVantageEntitlementError(f"Alpha Vantage permission denied: {notice}")
+            raise AlphaVantageEntitlementError("Alpha Vantage: permission_denied")
         if "api key" in low or "apikey" in low:
-            # Reuse the existing "not configured" error so a bad key surfaces as
-            # a real, actionable failure rather than a mislabeled rate limit (#991).
-            raise AlphaVantageNotConfiguredError(f"Alpha Vantage API key invalid or missing: {notice}")
-
+            raise AlphaVantageNotConfiguredError("Alpha Vantage: authentication_failed")
+        raise ValueError("Alpha Vantage: provider_notice")
+    if api_params.get("datatype") == "csv":
+        raise ValueError("Alpha Vantage: invalid_csv")
+    data_keys = {
+        "NEWS_SENTIMENT": ("feed",),
+        "INSIDER_TRANSACTIONS": ("data",),
+        "OVERVIEW": ("Symbol",),
+        "BALANCE_SHEET": ("annualReports", "quarterlyReports"),
+        "CASH_FLOW": ("annualReports", "quarterlyReports"),
+        "INCOME_STATEMENT": ("annualReports", "quarterlyReports"),
+    }.get(function_name)
+    if payload and data_keys:
+        field_type = str if function_name == "OVERVIEW" else list
+        if not any(isinstance(payload.get(key), field_type) for key in data_keys):
+            raise ValueError("Alpha Vantage: invalid_response")
     return response_text
 
 
@@ -151,7 +169,6 @@ def _filter_csv_by_date_range(csv_data: str, start_date: str, end_date: str) -> 
         # Convert back to CSV string
         return filtered_df.to_csv(index=False)
 
-    except Exception as e:
-        # If filtering fails, return original data with a warning
-        print(f"Warning: Failed to filter CSV data by date range: {e}")
-        return csv_data
+    except (ValueError, TypeError, IndexError, OverflowError):
+        pass
+    raise ValueError("Alpha Vantage: invalid_csv")

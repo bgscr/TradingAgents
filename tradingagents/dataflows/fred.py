@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 import requests
 
 from .errors import VendorNotConfiguredError
+from .vendor_http import checked_get
 
 logger = logging.getLogger(__name__)
 
@@ -116,21 +117,17 @@ def _resolve_series_id(indicator: str) -> str:
 
 
 def _request(path: str, params: dict) -> dict:
-    """GET a FRED endpoint, surfacing FRED's JSON error body on a bad request."""
+    """Return FRED data or a bounded provider failure."""
     api_params = {**params, "api_key": get_api_key(), "file_type": "json"}
-    response = requests.get(
-        f"{FRED_API_BASE}/{path}", params=api_params, timeout=REQUEST_TIMEOUT
-    )
-    # FRED returns 400 with a JSON {"error_message": ...} for unknown series IDs
-    # or malformed params; turn that into a clear, actionable error.
-    if response.status_code == 400:
-        try:
-            message = response.json().get("error_message", response.text)
-        except ValueError:
-            message = response.text
-        raise ValueError(f"FRED request failed: {message}")
-    response.raise_for_status()
-    return response.json()
+    response = checked_get(requests.get, f"{FRED_API_BASE}/{path}", params=api_params, timeout=REQUEST_TIMEOUT)
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict) or "error_message" in payload or "error_code" in payload:
+        raise ValueError("FRED: invalid_response")
+    return payload
+
 
 
 def get_macro_data(
