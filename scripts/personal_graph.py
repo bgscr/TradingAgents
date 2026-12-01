@@ -496,6 +496,12 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
             else "unknown",
             stop_stage=stop_stage,
         )
+        if personal_full and stop_stage == "graph_execution" and role_progress is not None:
+            receipt["failure_diagnostics"] = {
+                "last_entered_stage": stop_stage,
+                "category": "budget_stopped",
+                **role_progress.observation,
+            }
         if stop_stage == "research_synthesis" and state is not None:
             from tradingagents.personal_research_conclusion import PersonalResearchConclusion
 
