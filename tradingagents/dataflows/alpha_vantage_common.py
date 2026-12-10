@@ -129,7 +129,7 @@ def _make_api_request(function_name: str, params: dict) -> dict | str:
         "CASH_FLOW": ("annualReports", "quarterlyReports"),
         "INCOME_STATEMENT": ("annualReports", "quarterlyReports"),
     }.get(function_name)
-    if payload and data_keys:
+    if data_keys:
         field_type = str if function_name == "OVERVIEW" else list
         if not any(isinstance(payload.get(key), field_type) for key in data_keys):
             raise ValueError("Alpha Vantage: invalid_response")

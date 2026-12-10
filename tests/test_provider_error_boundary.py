@@ -108,6 +108,24 @@ def test_json_data_passes_unchanged(call, payload, wire):
     assert call() == text
 
 
+@pytest.mark.parametrize("endpoint,valid_payload", [
+    ("NEWS_SENTIMENT", {"feed": []}),
+    ("INSIDER_TRANSACTIONS", {"data": []}),
+    ("OVERVIEW", {"Symbol": "ABC"}),
+    ("BALANCE_SHEET", {"annualReports": []}),
+    ("CASH_FLOW", {"quarterlyReports": []}),
+    ("INCOME_STATEMENT", {"annualReports": []}),
+])
+def test_declared_json_shape(endpoint, valid_payload, wire):
+    wire(response(200, "{}"))
+    with pytest.raises(ValueError, match="^Alpha Vantage: invalid_response$"):
+        av._make_api_request(endpoint, {})
+
+    text = json.dumps({**valid_payload, "extra": "fixture"}, indent=2)
+    wire(response(200, text))
+    assert av._make_api_request(endpoint, {}) == text
+
+
 @pytest.mark.parametrize("body,expected", [
     ("time,RSI\n2026-10-16,43.5", "2026-10-16: 43.5"),
     ("time,other\n2026-10-16,43.5", "Error: Alpha Vantage invalid_indicator_columns"),
