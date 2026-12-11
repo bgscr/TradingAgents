@@ -339,8 +339,8 @@ def personal_sources(ticker=None, day=None, news=None):
 
 
 def run(config, ticker, day, output_root, started, *, preparation=None):
-    from tradingagents.market_history.coordinator import capture_history_requests
     from tradingagents.analysis_budget import AnalysisBudgetStopped, analysis_preparation_scope
+    from tradingagents.market_history.coordinator import capture_history_requests
     from tradingagents.run_diagnostics import (
         personal_analyst_output_scope,
         personal_bear_response_scope,

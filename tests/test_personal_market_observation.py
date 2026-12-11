@@ -32,14 +32,14 @@ from tradingagents.market_history.store import MarketHistoryStore
 def test_local_history_request(case, tmp_path, monkeypatch):
     from tradingagents.graph import trading_graph
 
-    runtime = dict(
-        market_history_mode="authoritative",
-        data_usage_mode="personal_research",
-        market_history_database_path=str(tmp_path / "main.db"),
-        market_history_payload_root=str(tmp_path / "payload"),
-        market_history_backup_root=str(tmp_path / "backup"),
-        tushare_calls_per_minute=1,
-    )
+    runtime = {
+        "market_history_mode": "authoritative",
+        "data_usage_mode": "personal_research",
+        "market_history_database_path": str(tmp_path / "main.db"),
+        "market_history_payload_root": str(tmp_path / "payload"),
+        "market_history_backup_root": str(tmp_path / "backup"),
+        "tushare_calls_per_minute": 1,
+    }
     registered = case == "registered_wait"
     if registered:
         from tradingagents.market_history.current_cache import compatibility_diagnostic
@@ -112,16 +112,16 @@ def test_local_history_request(case, tmp_path, monkeypatch):
             if endpoint == "daily"
             else "ts_code,trade_date,adj_factor"
         )
-        params = dict(
-            ts_type_name=tls.HTTPS_BASE,
-            ts_code="600895.SH",
-            limit=100,
-            offset=0,
-            end_date="20261126",
-        )
+        params = {
+            "ts_type_name": tls.HTTPS_BASE,
+            "ts_code": "600895.SH",
+            "limit": 100,
+            "offset": 0,
+            "end_date": "20261126",
+        }
         if endpoint == "daily":
             params["start_date"] = "20261125"
-        payload = dict(api_name=endpoint, fields=fields, token="synthetic", params=params)
+        payload = {"api_name": endpoint, "fields": fields, "token": "synthetic", "params": params}
         with monkeypatch.context() as local:
             local.setattr(ab, "_ACTIVE", budget)
             tls.send_once(tls.HTTPS_BASE + "/" + endpoint, payload, 10)
@@ -312,13 +312,16 @@ def test_nested_graph_cannot_modify_outer_operation(enabled):
     from tradingagents.market_history import coordinator as diag
 
     owner = object()
-    with diag.capture_history_requests(True) as outer, diag.history_request_workflow(owner):
-        with diag.history_request_operation(owner, "daily"):
+    with (
+        diag.capture_history_requests(True) as outer,
+        diag.history_request_workflow(owner),
+        diag.history_request_operation(owner, "daily"),
+    ):
+        diag.history_pre_transport(owner)
+        with diag.capture_history_requests(enabled) as inner:
             diag.history_pre_transport(owner)
-            with diag.capture_history_requests(enabled) as inner:
-                diag.history_pre_transport(owner)
-                diag.history_transport_entered("daily")
-                assert not inner
-            assert outer["last"] == {"operation": "daily", "phase": "pre_transport"}
             diag.history_transport_entered("daily")
-            assert outer["last"]["phase"] == "transport_entered"
+            assert not inner
+        assert outer["last"] == {"operation": "daily", "phase": "pre_transport"}
+        diag.history_transport_entered("daily")
+        assert outer["last"]["phase"] == "transport_entered"
