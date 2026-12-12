@@ -201,3 +201,67 @@ def test_indicator_analyst_tool(reply, expected, wire, monkeypatch, capsys):
     text = get_indicators.invoke({"symbol": "ABC", "indicator": "rsi", "curr_date": DAY})
     assert expected in text and DETAIL not in text and "fixture.invalid" not in text
     assert calls == [30] and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("payload,reason", [
+    ({"items": "0", "feed": []}, "no_data"),
+    ({"feed": [], "Information": "rate limit " + DETAIL}, "rate_limited"),
+    ({"feed": [], "Error Message": DETAIL}, "provider_error"),
+])
+def test_alpha_stock_news_falls_back_and_keeps_the_run_circuit(monkeypatch, wire, payload, reason):
+    from tradingagents.agents.utils.news_data_tools import get_news
+    from tradingagents.dataflows import config, interface
+    from tradingagents.dataflows.market_snapshot import authoritative_snapshot_run
+
+    monkeypatch.setattr(config, "_config", config.preview_config({"tool_vendors": {"get_news": "alpha_vantage,second"}}))
+    calls = wire(response(200, json.dumps(payload, indent=2)))
+    fallback = []
+
+    def second(*args):
+        fallback.append(args)
+        return "Secondary coverage"
+
+    monkeypatch.setitem(interface.VENDOR_METHODS["get_news"], "second", second)
+    with authoritative_snapshot_run():
+        for call_id, expected in (("news-1", reason), ("news-2", "circuit_open")):
+            message = get_news.invoke({
+                "type": "tool_call", "name": "get_news", "id": call_id,
+                "args": {"ticker": "ABC", "start_date": DAY, "end_date": DAY, "state": {}},
+            })
+            assert message.content == "Secondary coverage"
+            assert message.tool_call_id == call_id
+            first, selected = message.artifact["acquisition_outcomes"]
+            assert first["provider"] == "alpha_vantage" and first["reason"] == expected
+            assert selected["provider"] == "second"
+            assert message.artifact["selected_artifact"]["raw_text"] == message.content
+            assert DETAIL not in json.dumps(message.artifact)
+    assert calls == [30] and fallback == [("ABC", DAY, DAY)] * 2
+
+
+@pytest.mark.parametrize("feed", [[], [{"title": "Synthetic article"}]])
+def test_alpha_stock_news_only_selects_nonempty_feed(monkeypatch, wire, feed):
+    from tradingagents.agents.utils.news_data_tools import acquire_news
+    from tradingagents.dataflows import config
+
+    text = json.dumps({"feed": feed}, indent=2)
+    calls = wire(response(200, text))
+    monkeypatch.setattr(config, "_config", config.preview_config({"tool_vendors": {"get_news": "alpha_vantage"}}))
+    result = acquire_news("ABC", DAY, DAY, tool_call_id="only", source_ref="news:ABC", capability="get_news")
+    outcome, = result.outcomes
+    assert calls == [30] and outcome.provider == "alpha_vantage"
+    if feed:
+        assert result.value == result.artifact.raw_text == text
+    else:
+        assert result.value is None and result.artifact is None
+        assert outcome.reason.value == "no_data" and not outcome.retryable
+
+
+def test_alpha_empty_feed_falls_back_on_plain_stock_news_path(monkeypatch, wire):
+    from tradingagents.agents.utils.news_data_tools import get_news_legacy
+    from tradingagents.dataflows import config, interface
+
+    monkeypatch.setattr(config, "_config", config.preview_config({"tool_vendors": {"get_news": "alpha_vantage,second"}}))
+    monkeypatch.setitem(interface.VENDOR_METHODS["get_news"], "second", lambda *args: "Secondary coverage")
+    calls = wire(response(200, '{"feed":[]}'))
+    assert get_news_legacy("ABC", DAY, DAY) == "Secondary coverage"
+    assert calls == [30]
