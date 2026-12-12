@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import AIMessage
 from langgraph.graph import END, StateGraph
+from typer.testing import CliRunner
 
 import cli.main as cli_main
 import tradingagents.dataflows.config as config_module
@@ -1181,38 +1182,37 @@ def test_shipped_composition_builder_loads_explicit_operator_factory(
     assert "_qualified_routing_composition_factory" not in received["config"]
 
 
-@pytest.mark.parametrize("entrypoint", ["default_analysis_command", "analyze"])
+@pytest.mark.parametrize(
+    "command",
+    [pytest.param((), id="default_analysis_command"), pytest.param(("analyze",), id="analyze")],
+)
 def test_typer_analysis_entrypoints_forward_explicit_shadow_validation_workload(
     monkeypatch: pytest.MonkeyPatch,
-    entrypoint: str,
+    command: tuple[str, ...],
 ) -> None:
-    received: dict[str, object] = {}
+    calls: list[dict[str, object]] = []
     calendar_revision_id = "market-session-calendar=sha256:" + "a" * 64
 
     def run_analysis_spy(**kwargs):
-        received.update(kwargs)
+        calls.append(kwargs)
 
     monkeypatch.setattr(cli_main, "run_analysis", run_analysis_spy)
-    command = getattr(cli_main, entrypoint)
-    if entrypoint == "default_analysis_command":
-        command(
-            SimpleNamespace(invoked_subcommand=None),
-            checkpoint=False,
-            clear_checkpoints=False,
-            qualified_routing_validation=True,
-            qualified_routing_composition_factory="operator_fixture:build",
-            qualified_routing_calendar_revision_id=calendar_revision_id,
-        )
-    else:
-        command(
-            checkpoint=False,
-            clear_checkpoints=False,
-            qualified_routing_validation=True,
-            qualified_routing_composition_factory="operator_fixture:build",
-            qualified_routing_calendar_revision_id=calendar_revision_id,
-        )
+    result = CliRunner().invoke(
+        cli_main.app,
+        [
+            *command,
+            "--no-checkpoint",
+            "--qualified-routing-validation",
+            "--qualified-routing-composition-factory",
+            "operator_fixture:build",
+            "--qualified-routing-calendar-revision-id",
+            calendar_revision_id,
+        ],
+    )
 
-    assert received == {
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    assert calls[0] == {
         "checkpoint": False,
         "qualified_routing_validation": True,
         "qualified_routing_composition_factory": "operator_fixture:build",
