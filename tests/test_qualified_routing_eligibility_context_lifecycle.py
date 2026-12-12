@@ -14,6 +14,10 @@ from langchain_core.messages import AIMessage
 
 import tradingagents.dataflows.financial_eligibility_metadata as metadata_module
 import tradingagents.qualified_routing_eligibility_lifecycle as eligibility_lifecycle_module
+from tests.fixtures.financial_dispatch_comparison import (
+    authoritative_result_bytes,
+    fix_default_tool_message_ids,
+)
 from tradingagents.asset_configuration import resolve_run_asset_configuration
 from tradingagents.capability_routing import (
     MainlandCapability,
@@ -369,35 +373,9 @@ def _context_owned_shadow_node(
         clock=fixed_clock,
     )(state)
     assert legacy_calls == [1]
-    baseline_bytes = json.dumps(
-        {
-            "messages": [
-                message.model_dump(mode="json") for message in baseline["messages"]
-            ],
-            "evidence_state": baseline["evidence_state"],
-            "financial_dispatch_ledger": baseline["financial_dispatch_ledger"],
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
+    baseline_bytes = authoritative_result_bytes(baseline)
     legacy_calls[0] = 0
     return node, state, legacy_calls, baseline_bytes
-
-
-def _authoritative_result_bytes(result: dict[str, object]) -> bytes:
-    return json.dumps(
-        {
-            "messages": [
-                message.model_dump(mode="json") for message in result["messages"]
-            ],
-            "evidence_state": result["evidence_state"],
-            "financial_dispatch_ledger": result["financial_dispatch_ledger"],
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
 
 
 def _single_localized_shadow_failure(entry: dict[str, object]) -> dict[str, object]:
@@ -1513,6 +1491,7 @@ def test_financial_tool_node_creates_shadow_dispatcher_only_after_context_bind(
 def test_financial_tool_node_projects_typed_context_acquisition_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fix_default_tool_message_ids(monkeypatch)
     asset, plan = _qualified_asset_and_plan(monkeypatch)
     context = _context(asset, plan, run_label="ticket-07-context-result")
     failure = FinancialEligibilityAcquisitionResult.failed(
@@ -1544,7 +1523,7 @@ def test_financial_tool_node_projects_typed_context_acquisition_failure(
     assert acquirer.calls == 1
     assert owner.context is None
     assert "Total,100" in result["messages"][0].content
-    assert _authoritative_result_bytes(result) == baseline_bytes
+    assert authoritative_result_bytes(result) == baseline_bytes
     assert result["financial_dispatch_shadow_failure"] == (
         _single_localized_shadow_failure(
             {
@@ -1564,6 +1543,7 @@ def test_financial_tool_node_projects_typed_context_acquisition_failure(
 def test_financial_tool_node_sanitizes_context_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fix_default_tool_message_ids(monkeypatch)
     asset, plan = _qualified_asset_and_plan(monkeypatch)
     context = _context(asset, plan, run_label="ticket-07-context-exception")
     unsafe_exception = RuntimeError(
@@ -1596,7 +1576,7 @@ def test_financial_tool_node_sanitizes_context_exception(
     assert acquirer.calls == 1
     assert owner.context is None
     assert "Total,100" in result["messages"][0].content
-    assert _authoritative_result_bytes(result) == baseline_bytes
+    assert authoritative_result_bytes(result) == baseline_bytes
     assert result["financial_dispatch_shadow_failure"] == (
         _single_localized_shadow_failure(
             {
@@ -1624,6 +1604,7 @@ def test_financial_tool_node_sanitizes_context_exception(
 def test_financial_tool_node_distinguishes_context_owned_request_factory_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fix_default_tool_message_ids(monkeypatch)
     asset, plan = _qualified_asset_and_plan(monkeypatch)
     context = _context(asset, plan, run_label="ticket-07-request-factory")
     acquirer = _SuccessfulAcquirer(context)
@@ -1662,7 +1643,7 @@ def test_financial_tool_node_distinguishes_context_owned_request_factory_failure
     assert acquirer.calls == 1
     assert owner.context == context
     assert "Total,100" in result["messages"][0].content
-    assert _authoritative_result_bytes(result) == baseline_bytes
+    assert authoritative_result_bytes(result) == baseline_bytes
     assert result["financial_dispatch_shadow_failure"] == (
         _single_localized_shadow_failure(
             {
@@ -1686,6 +1667,7 @@ def test_financial_tool_node_distinguishes_context_owned_request_factory_failure
 def test_financial_tool_node_distinguishes_dispatcher_construction_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fix_default_tool_message_ids(monkeypatch)
     asset, plan = _qualified_asset_and_plan(monkeypatch)
     context = _context(asset, plan, run_label="ticket-07-dispatcher-construction")
     acquirer = _SuccessfulAcquirer(context)
@@ -1718,7 +1700,7 @@ def test_financial_tool_node_distinguishes_dispatcher_construction_failure(
     assert acquirer.calls == 1
     assert owner.context == context
     assert "Total,100" in result["messages"][0].content
-    assert _authoritative_result_bytes(result) == baseline_bytes
+    assert authoritative_result_bytes(result) == baseline_bytes
     assert result["financial_dispatch_shadow_failure"] == (
         _single_localized_shadow_failure(
             {

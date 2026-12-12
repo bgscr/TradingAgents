@@ -20,6 +20,10 @@ import cli.main as cli_main
 import tradingagents.dataflows.config as config_module
 import tradingagents.dataflows.interface as vendor_interface
 import tradingagents.qualified_routing_composition as composition_module
+from tests.fixtures.financial_dispatch_comparison import (
+    authoritative_result_bytes,
+    fix_default_tool_message_ids,
+)
 from tests.test_financial_capability_routing_selection import (
     _ANNUAL_PERIODS,
     _REPORTING_PERIODS,
@@ -2684,19 +2688,40 @@ def _financial_tool_state(asset, plan) -> dict[str, object]:
     return state
 
 
-def _authoritative_financial_result_bytes(result: dict[str, object]) -> bytes:
-    return json.dumps(
-        {
-            "messages": [
-                message.model_dump(mode="json") for message in result["messages"]
-            ],
-            "evidence_state": result["evidence_state"],
-            "financial_dispatch_ledger": result["financial_dispatch_ledger"],
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
+def test_dispatch_comparison_only_stabilizes_omitted_message_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tradingagents.dataflows import financial_dispatch
+
+    fix_default_tool_message_ids(monkeypatch)
+
+    def result(**overrides):
+        fields = {"content": "total", "tool_call_id": "call-1", **overrides}
+        return {
+            "messages": [financial_dispatch.ToolMessage(**fields)],
+            "evidence_state": {"source": "first"},
+            "financial_dispatch_ledger": [{"attempt": 1}],
+        }
+
+    default = result()
+    assert default["messages"][0].id == "test-message-call-1"
+    assert result(tool_call_id="call-2")["messages"][0].id == "test-message-call-2"
+    assert authoritative_result_bytes(default) == authoritative_result_bytes(result())
+
+    # Explicit IDs can look exactly like generated IDs and must still compare strictly.
+    explicit = "37753c92-99f6-4e03-ade6-1e646af4a817"
+    baseline = result(id=explicit)
+    assert baseline["messages"][0].id == explicit
+    expected = authoritative_result_bytes(baseline)
+    for changed in (
+        result(id="37753c92-99f6-4e03-ade6-1e646af4a818"),
+        result(id=explicit, tool_call_id="call-2"),
+        result(id=explicit, content="different"),
+        result(id=explicit, artifact={"source": "other"}),
+        {**baseline, "evidence_state": {"source": "second"}},
+        {**baseline, "financial_dispatch_ledger": [{"attempt": 2}]},
+    ):
+        assert authoritative_result_bytes(changed) != expected
 
 
 def _single_localized_shadow_failure(entry: dict[str, object]) -> dict[str, object]:
@@ -2832,6 +2857,7 @@ def test_disabled_statement_capability_keeps_legacy_dispatch(
 def test_shadow_dispatch_failure_cannot_change_legacy_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fix_default_tool_message_ids(monkeypatch)
     asset = _asset()
     plan = _preflight(monkeypatch, "qualified_v1_shadow").plan
     assert plan is not None
@@ -2909,8 +2935,8 @@ def test_shadow_dispatch_failure_cannot_change_legacy_output(
 
     assert legacy_calls == 1
     assert shadow_calls == 1
-    assert _authoritative_financial_result_bytes(result) == (
-        _authoritative_financial_result_bytes(baseline)
+    assert authoritative_result_bytes(result) == (
+        authoritative_result_bytes(baseline)
     )
     assert "LegacyTotal,100" in result["messages"][0].content
     assert result["financial_dispatch_ledger"]["contract_version"] == "1.0"
@@ -2959,6 +2985,7 @@ def test_shadow_dispatch_failure_cannot_change_legacy_output(
 def test_hostile_typed_reason_extraction_cannot_escape_or_change_legacy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fix_default_tool_message_ids(monkeypatch)
     asset = _asset()
     plan = _preflight(monkeypatch, "qualified_v1_shadow").plan
     assert plan is not None
@@ -3049,8 +3076,8 @@ def test_hostile_typed_reason_extraction_cannot_escape_or_change_legacy(
 
     assert observed_calls == baseline_calls == 1
     assert shadow_calls == 1
-    assert _authoritative_financial_result_bytes(observed) == (
-        _authoritative_financial_result_bytes(baseline)
+    assert authoritative_result_bytes(observed) == (
+        authoritative_result_bytes(baseline)
     )
     failure = observed["financial_dispatch_shadow_failure"]
     assert failure["failures"][0]["stage"] == "selection_dispatch"
@@ -3071,6 +3098,7 @@ def test_hostile_typed_reason_extraction_cannot_escape_or_change_legacy(
 def test_shadow_request_factory_failure_cannot_change_legacy_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fix_default_tool_message_ids(monkeypatch)
     asset = _asset()
     plan = _preflight(monkeypatch, "qualified_v1_shadow").plan
     assert plan is not None
@@ -3136,8 +3164,8 @@ def test_shadow_request_factory_failure_cannot_change_legacy_output(
 
     assert legacy_calls == 1
     assert factory_calls == 1
-    assert _authoritative_financial_result_bytes(result) == (
-        _authoritative_financial_result_bytes(baseline)
+    assert authoritative_result_bytes(result) == (
+        authoritative_result_bytes(baseline)
     )
     assert "LegacyTotal,100" in result["messages"][0].content
     assert result["financial_dispatch_shadow_failure"]["failure_count"] == 1
@@ -3147,6 +3175,7 @@ def test_shadow_request_factory_failure_cannot_change_legacy_output(
 def test_shadow_request_enrichment_failure_cannot_change_legacy_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fix_default_tool_message_ids(monkeypatch)
     asset = _asset()
     plan = _preflight(
         monkeypatch,
@@ -3242,8 +3271,8 @@ def test_shadow_request_enrichment_failure_cannot_change_legacy_output(
 
     assert legacy_calls == 1
     assert qualified_factory_calls == 0
-    assert _authoritative_financial_result_bytes(result) == (
-        _authoritative_financial_result_bytes(baseline)
+    assert authoritative_result_bytes(result) == (
+        authoritative_result_bytes(baseline)
     )
     assert "LegacyMetric: 100" in result["messages"][0].content
     assert result["financial_dispatch_ledger"]["contract_version"] == "1.0"
@@ -3267,6 +3296,7 @@ def test_shadow_request_enrichment_failure_cannot_change_legacy_output(
 def test_shadow_checkpoint_projection_failure_preserves_legacy_and_call_counts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fix_default_tool_message_ids(monkeypatch)
     asset = _asset()
     plan = _preflight(monkeypatch, "qualified_v1_shadow").plan
     assert plan is not None
@@ -3378,8 +3408,8 @@ def test_shadow_checkpoint_projection_failure_preserves_legacy_and_call_counts(
     assert baseline_qualified_calls == observed_qualified_calls
     assert baseline_qualified_calls > 0
     assert shadow_checkpoint_calls == 1
-    assert _authoritative_financial_result_bytes(observed) == (
-        _authoritative_financial_result_bytes(baseline)
+    assert authoritative_result_bytes(observed) == (
+        authoritative_result_bytes(baseline)
     )
     assert observed["financial_dispatch_shadow_failure"] == (
         _single_localized_shadow_failure(
