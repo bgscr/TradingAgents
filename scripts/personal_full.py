@@ -219,6 +219,9 @@ def main(argv=None):
     parser.add_argument("--ticker", required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-only", action="store_true")
+    mode.add_argument("--replay-archival-media", action="store_true", help="Read a pinned review for an existing sealed Full run")
+    parser.add_argument("--media-run-id")
+    parser.add_argument("--media-packet-sha256")
     mode.add_argument(
         "--run",
         action="store_true",
@@ -230,6 +233,16 @@ def main(argv=None):
         help="Use explicitly configured pre-existing research data",
     )
     parser.add_argument("--basic", action="store_true")
+    parser.add_argument("--supplement-evidence", action="store_true",
+                        help="Attach separately verified public evidence after a completed Full run")
+    parser.add_argument("--supplement-ticket", help="Select one offline producer attempt by UUID and file digest")
+    supplement_input = parser.add_mutually_exclusive_group()
+    supplement_input.add_argument("--supplement-originals-sha256",
+                                  help="SHA-256 of the independently reviewed originals for candidate discovery")
+    supplement_input.add_argument("--supplement-replay-sha256",
+                        help="Replay the reviewed local supplement packet with this SHA-256")
+    parser.add_argument("--skip-analysis-evidence", action="store_true",
+                        help="Skip pre-analysis reading of locally reviewed MyAgentSearch news")
     parser.add_argument("--skip-news", action="store_true")
     parser.add_argument("--skip-margin", action="store_true")
     parser.add_argument("--skip-ratio", action="store_true")
@@ -240,6 +253,33 @@ def main(argv=None):
         help="Locally declared account points for the optional moneyflow_dc lookup",
     )
     args = parser.parse_args(argv)
+    if args.replay_archival_media or args.media_run_id is not None or args.media_packet_sha256 is not None:
+        media_options = {"ticker", "replay_archival_media", "media_run_id", "media_packet_sha256"}
+        if (
+            not args.replay_archival_media or not args.media_run_id or not args.media_packet_sha256
+            or any(v is not None and v is not False for k, v in vars(args).items() if k not in media_options)
+        ):
+            parser.error("media replay requires only a ticker, run ID and reviewed packet digest")
+        try:
+            from scripts.personal_media_replay import replay
+
+            result = replay(ROOT / "reports" / "personal", args.ticker, args.media_run_id, args.media_packet_sha256)
+        except Exception:
+            # Parser, binding and storage details may contain private paths or source material.
+            print(json.dumps({"status": "archival_media_rejected"}))
+            return 2
+        print(json.dumps(result))
+        return 0
+    if args.supplement_ticket is not None and not (
+        args.supplement_evidence and not args.supplement_replay_sha256
+        and re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", args.supplement_ticket)
+    ):
+        parser.error("--supplement-ticket requires --supplement-evidence and an exclusive attempt ticket")
+    selection_digest = args.supplement_replay_sha256 or args.supplement_originals_sha256
+    if selection_digest is not None and not (
+        args.supplement_evidence and re.fullmatch("[0-9a-f]{64}", selection_digest)
+    ):
+        parser.error("a supplement packet requires --supplement-evidence and a lowercase SHA-256")
     if args.fetch_eastmoney_ratio and (args.basic or args.skip_ratio or args.prepared_data):
         parser.error("--fetch-eastmoney-ratio requires personal Full with the ratio selected")
     from scripts import personal_graph, personal_observations
@@ -279,6 +319,7 @@ def main(argv=None):
         config = dict(
             DEFAULT_CONFIG, market_history_mode="current", data_usage_mode="personal_research"
         )
+        config["personal_analysis_evidence"] = not args.skip_analysis_evidence
         config["personal_mode"] = "basic" if args.basic else "full"
         config["personal_fetch_dc_ratio"] = args.fetch_eastmoney_ratio
         config["personal_dc_meets_minimum"] = meets_minimum
@@ -408,6 +449,14 @@ def finish(args, result, keys, config, started, session):
         return 0 if result["preflight_ready"] else 2
     from unittest.mock import patch
 
+    supplement_limit = None
+    if (
+        args.supplement_evidence and not args.basic and not args.skip_news
+        and (not args.prepared_data or args.supplement_replay_sha256 or args.supplement_ticket)
+    ):
+        # The graph subtracts its admitted calls from session.maximum for the final data phase.
+        # Compare the final all-phase receipt to the original total exactly once.
+        supplement_limit = session.maximum if session is not None else config["analysis_max_calls"]
     with patch.dict(os.environ, keys):
         receipt = personal_graph.run(
             config,
@@ -416,6 +465,21 @@ def finish(args, result, keys, config, started, session):
             ROOT / "reports" / "personal",
             started,
             preparation=session,
+        )
+    if (
+        supplement_limit is not None
+        and receipt.get("status") == "completed" and receipt.get("report_written")
+        and receipt.get("usage_final") is True
+    ):
+        from scripts.personal_supplement import attach
+
+        receipt["supplement_evidence"] = attach(
+            ROOT / "reports" / "personal", receipt, args.supplement_replay_sha256,
+            originals_sha256=args.supplement_originals_sha256,
+            ticket=args.supplement_ticket,
+            maximum=supplement_limit,
+            deadline=started[1] + config["analysis_timeout_seconds"],
+            wall_deadline=started[0] + config["analysis_timeout_seconds"],
         )
     print(json.dumps(receipt, ensure_ascii=False))
     if receipt["status"] != "completed" or not receipt["report_written"]:

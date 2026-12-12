@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -66,11 +66,16 @@ from tradingagents.financial_observations import (
 )
 from tradingagents.run_diagnostics import record_output
 
+if TYPE_CHECKING:
+    from scripts.personal_analysis_news import ReviewedNews
+
+
 logger = logging.getLogger(__name__)
 
 _REPORT_TOOL_NAME = AnalystEvidenceReport.__name__
 _SOURCE_PREVIEW_LIMIT = 4_000
 _PERSONAL_FULL_PROMPTS = ContextVar("personal_full_analyst_prompts", default=False)
+_PERSONAL_NEWS_CONTEXT: ContextVar[tuple[str, str, ReviewedNews] | None] = ContextVar("personal_reviewed_news", default=None)
 _PERSONAL_EVIDENCE_GUIDANCE = {
     "market": (
         "Use one complete verified OHLCV or exact indicator row per claim, with its date and period. "
@@ -136,13 +141,22 @@ MARKET_EVIDENCE_GUIDANCE = (
 
 
 @contextmanager
-def personal_full_prompt_scope(enabled: bool):
+def personal_full_prompt_scope(enabled: bool, *, reviewed_news: tuple[str, str, ReviewedNews] | None = None):
     """Select the analyst policy inside one personal Full graph run."""
     token = _PERSONAL_FULL_PROMPTS.set(enabled)
+    news_token = _PERSONAL_NEWS_CONTEXT.set(reviewed_news if enabled else None)
     try:
         yield
     finally:
+        _PERSONAL_NEWS_CONTEXT.reset(news_token)
         _PERSONAL_FULL_PROMPTS.reset(token)
+
+
+def personal_news_context(ticker: str, session: str) -> ReviewedNews | None:
+    binding = _PERSONAL_NEWS_CONTEXT.get()
+    if binding and binding[:2] == (ticker, session):
+        return binding[2]
+    return None
 
 
 def personal_full_analysts_active() -> bool:
@@ -662,7 +676,9 @@ def _finalization_prompt(
 
     source_catalog, preview_omitted_evidence = _collected_evidence_preview(messages, ticker, trade_date)
     source_context = f"Allowed source refs and collected evidence:\n{source_catalog}\n\n"
-    if auxiliary_context:
+    if auxiliary_context and analyst == "news":
+        source_context += auxiliary_context + "\n\n"
+    elif auxiliary_context:
         source_context += (
             "Deterministic auxiliary observations (report commentary only; do not add "
             "material_claims, evidence_notes, source refs or rating premises from this section). "
@@ -867,7 +883,7 @@ def _unavailable_result(
 
 
 def finalize_observed_unavailable_news(
-    messages: list[Any], ticker: str, trade_date: str,
+    messages: list[Any], ticker: str, trade_date: str, *, reviewed_news: ReviewedNews | None = None,
 ) -> AnalystSubmissionResult | None:
     """Submit a coverage limitation only after the scoped issuer query actually returned."""
     paired = _paired_tool_turns(messages)
@@ -896,7 +912,6 @@ def finalize_observed_unavailable_news(
                 issuer_unavailable = True
     if not issuer_unavailable:
         return None
-
     report, claims, notes = _normalize_submission(
         AnalystEvidenceReport(
             report_markdown="本次查询未取得可核验的发行人新闻正文。覆盖不足，无法判断期间是否发生发行人事件。",
@@ -904,6 +919,16 @@ def finalize_observed_unavailable_news(
         "news",
     )
     record_output("news", "finalizer", 0, {}, outcome="deterministic_unavailable_news")
+    if reviewed_news is not None:
+        from tradingagents.analysis_budget import active_budget
+
+        # No caller reserves downstream capacity for an extra model turn.
+        # The checked observation already owns its fixed sentence and citation.
+        budget = active_budget()
+        if budget is not None:
+            budget.check()
+        report += "\n\n" + reviewed_news.commentary
+        record_output("news", "supplement", 0, {}, outcome="reviewed_fact_rendered")
     return AnalystSubmissionResult(
         message=AIMessage(content=report), report=report, claims=claims, notes=notes,
         submission_source=_submission_source("news", EvidenceStatus.AVAILABLE, "observed_unavailable"),
