@@ -154,6 +154,51 @@ class ProposalContract(unittest.TestCase):
                 P["proposed_close_bindings"](ticker, day, raw, digest)
 
 
+def reviewed_powershell(expected):
+    executable = shutil.which("pwsh.exe")
+    if not executable:
+        raise ValueError("reviewed_powershell_required: pwsh.exe not found")
+    try:
+        actual = H["sha"](Path(executable).read_bytes())
+    except OSError:
+        raise ValueError("reviewed_powershell_required: cannot read pwsh.exe") from None
+    if actual != expected:
+        raise ValueError(
+            f"reviewed_powershell_required: pwsh.exe SHA-256 mismatch (expected {expected}, actual {actual})"
+        )
+    return executable
+
+
+class PowerShellPrerequisite(unittest.TestCase):
+    def test_missing_or_unreadable_executable_is_not_a_hash_mismatch(self):
+        with patch.object(shutil, "which", return_value=None), self.assertRaisesRegex(
+            ValueError, "^reviewed_powershell_required: pwsh.exe not found$"
+        ):
+            reviewed_powershell("0" * 64)
+        with (
+            patch.object(shutil, "which", return_value="private-path"),
+            patch.object(Path, "read_bytes", side_effect=PermissionError("private-path")),
+            self.assertRaisesRegex(ValueError, "^reviewed_powershell_required: cannot read pwsh.exe$"),
+        ):
+            reviewed_powershell("0" * 64)
+
+    def test_only_an_exact_executable_digest_passes(self):
+        expected = H["sha"](b"reviewed")
+        actual = H["sha"](b"different")
+        with (
+            patch.object(shutil, "which", return_value="fixture") as which,
+            patch.object(Path, "read_bytes", side_effect=[b"different", b"reviewed"]),
+        ):
+            with self.assertRaises(ValueError) as error:
+                reviewed_powershell(expected)
+            self.assertEqual(
+                str(error.exception),
+                f"reviewed_powershell_required: pwsh.exe SHA-256 mismatch (expected {expected}, actual {actual})",
+            )
+            which.assert_called_once_with("pwsh.exe")
+            self.assertEqual(reviewed_powershell(expected), "fixture")
+
+
 @unittest.skipUnless(
     os.name == "nt", "requires reviewed Windows PowerShell 7 and a local project runtime"
 )
@@ -172,10 +217,8 @@ class LatestRecipe(unittest.TestCase):
         cls.public = cls.root / "public"
         cls.prepare_public()
         cls.station = cls.root / "independent fixture inputs"
-        cls.pwsh = shutil.which("pwsh.exe")
         policy = json.loads((cls.public / "config/ordinary-full-pair-policy.json").read_bytes())
-        if not cls.pwsh or H["sha"](Path(cls.pwsh).read_bytes()) != policy["executable_sha256"]:
-            raise ValueError("reviewed_powershell_required")
+        cls.pwsh = reviewed_powershell(policy["executable_sha256"])
         cls.deps = Path(sys.executable).absolute().parents[1] / "Lib/site-packages"
         cls.env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR", "TEMP", "TMP")}
         cls.env.update(POWERSHELL_TELEMETRY_OPTOUT="1", DOTNET_CLI_TELEMETRY_OPTOUT="1")
