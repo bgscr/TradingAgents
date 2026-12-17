@@ -24,6 +24,13 @@ Select the single most-specific role by `.codex/agents/*.toml`. Those files decl
 
 Small localized edits may be self-reviewed. High-risk or cross-module changes require an independent read-only `reviewer`: check Spec compliance, then code quality, evidence/security boundaries and relevant regression coverage. When a task/skill requires independent Standards and Spec reviews, use separate reviewers with separate contexts, **sequentially** to respect the concurrency cap. Keep both reports; one axis cannot substitute for the other. Findings are `Critical`, `Important` or `Minor`, with file/evidence references. Delegates return files analyzed/modified, findings or changes, and verification/limitations.
 
+## Configuration and constants
+
+- Never commit credentials. Read them through the project's approved credential mechanism and keep them out of logs, examples, and test fixtures. Use synthetic values in tests.
+- Do not embed deployment-specific paths, endpoints, or operator-tunable defaults in business logic. Use the existing configuration layer with named, validated defaults and an explicit precedence. Keep fixtures local to tests; do not promote sample values to production defaults.
+- Keep protocol versions, trust boundaries, security allowlists, and enforced budget ceilings as named policy constants in the owning module or contract. Do not make them operator-overridable just to remove a literal. Policy changes require positive and negative regression tests.
+- Document intentionally limited pilots. When a policy spans repositories, keep the supported scope and versions explicit and test both sides before widening it. Do not generalize a pilot by accepting arbitrary inputs.
+
 ## Verification
 
 Choose checks that exercise the changed behavior within the authorized environment. A documentation/configuration edit normally needs parsing, links and scope checks. Broad code changes warrant targeted tests followed by `rtk pytest -q` and `rtk ruff check .` only where the task's execution and isolation contracts allow them. Do not assume repository tests have no production/native access. After relevant checks pass, repeat or broaden only for new changes, failures or unresolved concerns. Preserve the distinction between test setup, executed results, reproduced mechanisms, historical causation and qualification authority.
