@@ -254,6 +254,18 @@ An interface will appear showing results as they load, letting you track the age
 
 ### Implementation Details
 
+The general CLI and Python graph default to OpenAI `gpt-6.3-astra` on both lanes.
+The native Responses API uses Standard service (`service_tier="default"`), Medium
+reasoning for quick calls and High for deep calls, with 8,192 output tokens per
+request and SDK retries off by default. Set `TRADINGAGENTS_OPENAI_REASONING_EFFORT`
+to override both efforts or choose another model in either menu. Environment
+overrides for the provider and model IDs still take precedence.
+
+On Windows, `.\start_tradingagents.ps1` offers the general CLI first.
+The separate bounded mainland `-Full` route retains its approved DeepSeek policy
+and limits. The general CLI does not inherit Full's call and time limits.
+The personal research launcher keeps its own provider settings.
+
 We built TradingAgents with LangGraph to ensure flexibility and modularity. The framework supports multiple LLM providers: OpenAI, Google, Anthropic, xAI, DeepSeek, Qwen (Alibaba DashScope, international and China endpoints), GLM (Zhipu), MiniMax (global + China), OpenRouter, Ollama for local models, and Azure OpenAI for enterprise.
 
 ### Python Usage
@@ -279,8 +291,8 @@ from tradingagents.default_config import DEFAULT_CONFIG
 
 config = DEFAULT_CONFIG.copy()
 config["llm_provider"] = "openai"        # e.g. openai, google, anthropic, deepseek, groq, ollama; openai_compatible covers any OpenAI-compatible endpoint (vLLM, LM Studio, llama.cpp, ...)
-config["deep_think_llm"] = "gpt-5.5"     # Model for complex reasoning
-config["quick_think_llm"] = "gpt-5.4-mini" # Model for quick tasks
+config["deep_think_llm"] = "gpt-6.3-astra"   # High reasoning by default
+config["quick_think_llm"] = "gpt-6.3-astra"  # Medium reasoning by default
 config["max_debate_rounds"] = 2
 
 ta = TradingAgentsGraph(debug=True, config=config)
@@ -359,18 +371,17 @@ _, decision = ta.propagate("NVDA", "2026-01-15")
 
 TradingAgents is LLM-driven, so two runs of the same ticker and date can differ. This is expected for a research tool built on language models, not a defect. The variation comes from a few distinct sources, and it helps to separate them.
 
-Language model sampling is non-deterministic. Even at a fixed temperature, providers do not guarantee byte-identical output across calls, and reasoning models (the default GPT-5.x family, and any thinking-mode model) vary the most because their internal reasoning is itself sampled.
+Language model sampling is non-deterministic. Even at a fixed temperature, providers do not guarantee byte-identical output across calls, and reasoning models (including GPT-6.3 Astra) vary the most because their internal reasoning is itself sampled.
 
 Live data moves. News, StockTwits, and Reddit return different content as time passes, so a run today sees different inputs than a run last week even for the same historical trade date. Pin the analysis date to hold the price and indicator window fixed, but the social and news sources still reflect "now".
 
-To reduce variation you can lower the sampling temperature. Set `temperature` in your config (or `TRADINGAGENTS_TEMPERATURE` in `.env`); lower values make models that honor it more repeatable. The current curated models are reasoning-first and largely ignore temperature, so for tighter reproducibility use a non-reasoning model, which you can set explicitly via the Custom model ID option.
+To reduce variation you can lower the sampling temperature. Set `temperature` in your config (or `TRADINGAGENTS_TEMPERATURE` in `.env`); lower values make models that honor it more repeatable. Leave temperature unset for Astra. To tune it, explicitly choose a model that supports sampling controls.
 
 ```python
 config = DEFAULT_CONFIG.copy()
 config["llm_provider"] = "openai"
+config["deep_think_llm"] = config["quick_think_llm"] = "gpt-4.1"
 config["temperature"] = 0.0
-# Reasoning models ignore temperature. For tighter reproducibility, set a
-# non-reasoning deep/quick model explicitly (e.g. via the Custom model ID option).
 ```
 
 What does not vary anymore: the analyzed company identity is resolved deterministically from the ticker before any agent runs, and the market analyst grounds exact price and indicator claims in a verified data snapshot. Earlier reports of "different companies" or fabricated price levels across runs are addressed by these two mechanisms.

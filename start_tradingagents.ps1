@@ -12,14 +12,25 @@ else {
 }
 
 $AppDir = (Resolve-Path -LiteralPath $ScriptDir).Path
-# Interactive starts use the same bounded latest Full route as an explicit run.
+# Keep the release-bound mainland workflow separate from the general CLI.
 if ($args.Count -eq 0 -and -not $DryRun) {
+    $routes = [System.Management.Automation.Host.ChoiceDescription[]]@(
+        '&CLI (general analysis, configured models)',
+        '&Full (bounded mainland research, DeepSeek)',
+        'E&xit'
+    )
+    $routeChoice = $Host.UI.PromptForChoice(
+        'TradingAgents', 'CLI defaults to OpenAI GPT-6.3 Astra. Full limits (60 calls / 20 min) apply only to Full.', $routes, 0
+    )
+    if ($routeChoice -notin 0, 1) { exit 0 }
+}
+if ($args.Count -eq 0 -and -not $DryRun -and $routeChoice -eq 1) {
     $symbol = Read-Host 'Mainland stock code with exchange (e.g. 000001.SZ); blank cancels'
     if ([string]::IsNullOrWhiteSpace($symbol)) { exit 0 }
     $symbol = $symbol.Trim().ToUpperInvariant()
     if ($symbol -cnotmatch '^[0-9]{6}[.](SH|SS|SZ)$') { throw 'Invalid mainland stock code or exchange.' }
     $choices = [System.Management.Automation.Host.ChoiceDescription[]]@('&Yes', '&No')
-    $message = "Start latest Full research for $symbol using configured providers? Up to 60 external attempts, 3 financial, 20 minutes."
+    $message = "Start latest bounded Full research for $symbol using DeepSeek? Up to 60 external attempts, 3 financial, 20 minutes."
     if ($Host.UI.PromptForChoice('Full research', $message, $choices, 1) -ne 0) { exit 0 }
     $args = @('-Full', '-Ticker', $symbol, '-Run', '-UseProjectEnv')
 }
@@ -200,6 +211,7 @@ if ($DryRun) {
     Write-Host "AppDir=$AppDir"
     Write-Host "VenvActivate=$VenvActivate"
     Write-Host "Launcher=tradingagents"
+    Write-Host "Command=$VenvPython -m cli.main"
     Get-DevelopmentRuntimeConfiguration -Root $AppDir |
         ForEach-Object { Write-Host $_ }
     exit 0
@@ -216,10 +228,6 @@ Set-Location -LiteralPath $AppDir
 
 Write-Host "Starting TradingAgents development environment..." -ForegroundColor Green
 
-try {
-    tradingagents @args
-}
-catch {
-    Write-Host "tradingagents command failed; falling back to python -m cli.main..." -ForegroundColor Yellow
-    python -m cli.main @args
-}
+# Select the entry before launching. A failed analysis must never be started again.
+& $VenvPython -m cli.main @args
+exit $LASTEXITCODE

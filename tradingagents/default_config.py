@@ -1,6 +1,8 @@
 import json
 import os
 
+OPENAI_DEFAULT_MODEL = "gpt-6.3-astra"
+
 # Explicit test-only opt-out. Normal application imports still load the profile.
 # Latch across reloads: clearing the environment cannot turn skipped defaults
 # into runtime-authorized configuration. Restart without the flag to run normally.
@@ -330,8 +332,8 @@ DEFAULT_CONFIG = _apply_env_overrides({
     "memory_log_max_entries": None,
     # LLM settings
     "llm_provider": "openai",
-    "deep_think_llm": "gpt-5.5",
-    "quick_think_llm": "gpt-5.4-mini",
+    "deep_think_llm": OPENAI_DEFAULT_MODEL,
+    "quick_think_llm": OPENAI_DEFAULT_MODEL,
     # When None, each provider's client falls back to its own default endpoint
     # (api.openai.com for OpenAI, generativelanguage.googleapis.com for Gemini, ...).
     # The CLI overrides this per provider when the user picks one. Keeping a
@@ -352,7 +354,7 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # provider/SDK at its own default (usually 2). Raise it to ride out bursty
     # 429 throttling on rate-limited deployments instead of aborting a run (#1091).
     "llm_max_retries": None,
-    # Explicit DeepSeek output cap; None preserves provider defaults. Not a cost cap.
+    # Optional DeepSeek or native Astra pair cap. Astra defaults to 8192 output tokens.
     "llm_max_output_tokens": None,
     # Opt-in admission limits, not a monetary cap. No personal config is changed.
     "analysis_budget_enabled": False,

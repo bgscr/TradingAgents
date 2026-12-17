@@ -2,6 +2,8 @@
 
 ## Current handoff
 
+**2026-12-17 · General OpenAI defaults.** Check the revision before assuming a model choice. At `e8ba6a1`, the quick and deep defaults were `gpt-5.4-mini` and `gpt-5.5`. The proposed update selects `gpt-6.3-astra` for both paths, with medium and high reasoning respectively and standard service. Explicit overrides still take precedence. See the [general configuration guide](../../README.md).
+
 **2026-12-17 · Personal Full analysis is blocked on market data.** The goal is a Chinese report for the latest completed trading session, with verified evidence, recorded coverage and reconciled usage. A previous daily-price request counted as an attempt locally. Delivery remains unknown. An overlapping request could count again, even with a different date range.
 
 Use local evidence to check the latest completed exchange session, identity and calendar coverage, and the age and continuity of cached prices. **Reconcile the earlier attempt** before considering any overlapping fetch. Keep live analysis paused while the evidence is incomplete.
@@ -23,3 +25,9 @@ A fresh clone contains the shared code and this summary. Private receipts, local
 - **Verification.** Eight offline PowerShell groups passed. A synthetic Full run produced one test report without fetching more market data. A live Full run with this candidate remains unverified.
 - **Delivery.** The market-data candidate is uninstalled and uncommitted. The empty news feed fallback (`6bcc502`) and Windows test changes (`f8d473f`, `fa7fec2`) are separate commits. Check the target branch for those commits before relying on them. A local commit alone does not confirm publication.
 - **Open work.** The daily-price attempt remains unresolved. Check for an existing verified local result or evidence that uniquely accounts for that attempt before planning another request.
+
+### 2026-12-17 · General OpenAI defaults and response handling
+
+- **Change.** The first candidate broke standalone configuration loading, accepted incomplete text in a completed response and copied structured tool metadata into a draft after report validation failed. The revision keeps configuration self-contained, checks message status before text conversion and extracts only visible text for drafts. Tool history retains structured data needed for subsequent calls.
+- **Verification.** Isolated tests exercise both minimal preflight fixtures, normal and incomplete replies, invalid reports with and without visible text, and the PowerShell and CLI defaults. These checks use synthetic responses. Live provider behavior and a fresh installation remain unverified.
+- **Delivery.** Compare the reviewed patch with the target branch before treating the update as published. Keep the personal Full changes and release lock separate. Recheck market preflight against the exact installed revision before live use.

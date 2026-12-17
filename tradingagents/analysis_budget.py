@@ -39,7 +39,7 @@ PERSONAL_LONG_ARGUMENT_OUTPUT_TOKENS = 8192
 
 
 def coerce_output_token_limit(value):
-    """Explicit DeepSeek Chat Completions completion cap, never an invoice cap."""
+    """Validate the common range before applying model-specific limits."""
     if value is None:
         return None
     if isinstance(value, str) and value.isascii() and value.isdecimal():
@@ -850,7 +850,12 @@ def inspect_budget_config(config: dict) -> tuple[tuple[str, str], ...]:
     try:
         limit = coerce_output_token_limit(config.get("llm_max_output_tokens"))
         if limit is not None and str(config.get("llm_provider", "")).lower() != "deepseek":
-            issues.append(("llm_max_output_tokens", "requires_deepseek"))
+            from tradingagents.llm_clients.astra import MAX_OUTPUT_TOKENS, supports_output_limit
+
+            if not supports_output_limit(config):
+                issues.append(("llm_max_output_tokens", "requires_deepseek"))
+            elif limit > MAX_OUTPUT_TOKENS:
+                issues.append(("llm_max_output_tokens", "exceeds_astra_output_limit"))
     except ValueError:
         issues.append(("llm_max_output_tokens", "must_be_positive_supported_integer"))
     try:

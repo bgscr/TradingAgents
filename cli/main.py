@@ -852,10 +852,14 @@ def get_user_selections():
             "Configure Gemini thinking mode", ask_gemini_thinking_config,
         )
     elif provider_lower == "openai":
+        from tradingagents.llm_clients.astra import MODEL, native_endpoint
+
+        split_effort = MODEL in (selected_shallow_thinker, selected_deep_thinker) and native_endpoint(backend_url)
         reasoning_effort = thinking_value_or_prompt(
             "TRADINGAGENTS_OPENAI_REASONING_EFFORT", "openai_reasoning_effort",
             "Reasoning effort", "Step 8: Reasoning Effort",
-            "Configure OpenAI reasoning effort level", ask_openai_reasoning_effort,
+            "Configure OpenAI reasoning effort level",
+            (lambda: ask_openai_reasoning_effort(split_effort=True)) if split_effort else ask_openai_reasoning_effort,
         )
     elif provider_lower == "anthropic":
         anthropic_effort = thinking_value_or_prompt(
