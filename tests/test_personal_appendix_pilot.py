@@ -187,7 +187,8 @@ def test_conflicting_replay_preserves_first_appendix(core):
     assert (core / "status.json").read_bytes() == raw
 
 
-def test_same_personal_entry_seals_before_synthetic_appendix(tmp_path, monkeypatch, capsys):
+def test_same_personal_entry_seals_before_synthetic_appendix(tmp_path_factory, monkeypatch, capsys):
+    tmp_path = tmp_path_factory.mktemp("pa")  # Keep the Windows artifact-store paths short.
     from scripts import personal_full, personal_graph
     from tests.test_personal_deepseek_policy import install_personal_deepseek_wire
 

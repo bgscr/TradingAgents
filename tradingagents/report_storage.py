@@ -181,12 +181,14 @@ class ReportStore:
             os.mkdir(parts[-1], dir_fd=parent)
         self.directory(parts)
 
-    def read_bytes(self, relative):
+    def read_bytes(self, relative, *, maximum=None):
         """Read immutable input while retaining its handles through store exit."""
         parts = self._parts(relative)
         for record in self._created:
             if self._parts(record[0]) == parts:
                 self._verify_created(*record)
+                if maximum is not None and record[4] > maximum:
+                    raise ValueError("report input too large")
                 record[1].seek(0)
                 return record[1].read()
         try:
@@ -204,7 +206,11 @@ class ReportStore:
         self._stack.enter_context(stream)
         info = os.fstat(stream.fileno())
         _ordinary(info, directory=False)
-        data = stream.read()
+        if maximum is not None and info.st_size > maximum:
+            raise ValueError("report input too large")
+        data = stream.read() if maximum is None else stream.read(maximum + 1)
+        if maximum is not None and len(data) > maximum:
+            raise ValueError("report input too large")
         record = (relative, stream, (info.st_dev, info.st_ino), sha256(data).hexdigest(), len(data))
         self._verify_created(*record)
         self._created.append(record)
