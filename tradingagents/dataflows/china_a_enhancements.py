@@ -607,18 +607,22 @@ def _sector_metric(row: pd.Series, names: tuple[str, ...]) -> str:
     return "" if value.casefold() in {"unknown", "nan", "-", "--"} else value
 
 
+def _fetch_today_sector_flow(curr_date: str) -> pd.DataFrame:
+    # Check inside the source worker in case dispatch straddles Shanghai midnight.
+    if curr_date != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat():
+        raise ValueError("today-only sector data")
+    return ak.stock_sector_fund_flow_rank(indicator="今日")
+
+
 def _sector_flow_result(frame: pd.DataFrame, terms: list[str], curr_date: str) -> SourceResult:
     source = "stock_sector_fund_flow_rank"
+    # Recheck after I/O. This endpoint has no observation date, even with alias columns.
+    if curr_date != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat():
+        return SourceResult(source, "unavailable", None, error="today-only sector data")
     if not terms:
         return SourceResult(source, "ok", curr_date, (
             "no ticker-specific industry/concept fields available to filter sector fund flow",
         ))
-
-    # AkShare's 今日 columns have no observation date. Never backdate them.
-    if ("今日涨跌幅" in frame or "今日主力净流入-净额" in frame) and (
-        curr_date != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    ):
-        return SourceResult(source, "unavailable", None, error="today-only sector data")
 
     records = []
     matched = False
@@ -686,7 +690,7 @@ def _collect_industry_policy(instrument, curr_date: str) -> list[SourceResult]:
 
     frame, error = _call_source(
         "stock_sector_fund_flow_rank",
-        lambda: ak.stock_sector_fund_flow_rank(indicator="今日"),
+        lambda: _fetch_today_sector_flow(curr_date),
     )
     if error:
         results.append(error)

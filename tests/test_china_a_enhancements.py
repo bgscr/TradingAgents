@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import pandas as pd
 import pytest
 
@@ -341,7 +343,7 @@ def test_partial_enrichment_snapshot_is_cached_with_status(monkeypatch, tmp_path
 
 
 @pytest.mark.unit
-def test_industry_policy_uses_ticker_specific_profile_fields(monkeypatch, tmp_path):
+def test_industry_policy_uses_ticker_specific_profile_fields(monkeypatch, tmp_path, industry_clock):
     import tradingagents.dataflows.config as config_module
     from tradingagents.dataflows import china_a_enhancements as enh
     from tradingagents.dataflows.config import set_config
@@ -565,22 +567,30 @@ def test_all_preset_preserves_source_lines_for_each_requested_category(monkeypat
 
 
 @pytest.fixture
-def industry_sources(monkeypatch, tmp_path):
-    from datetime import datetime, timezone
+def industry_clock(monkeypatch):
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    class FixedClock(datetime):
+        instant = datetime(2026, 6, 29, 16, 1, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return super().now()
+            return cls.instant.astimezone(tz)
+
+    monkeypatch.setattr(enh, "datetime", FixedClock)
+    return FixedClock
+
+
+@pytest.fixture
+def industry_sources(monkeypatch, tmp_path, industry_clock):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     from tradingagents.dataflows import china_a_enhancements as enh
     from tradingagents.dataflows.config import set_config
 
-    class FixedClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            if tz is None:
-                return super().now()
-            return datetime(2026, 6, 29, 16, 1, tzinfo=timezone.utc).astimezone(tz)
-
-    monkeypatch.setattr(enh, "datetime", FixedClock)
     set_config({"data_cache_dir": str(tmp_path)})
     sources = SimpleNamespace(
         stock_individual_info_em=Mock(return_value=pd.DataFrame({"行业": ["半导体"]})),
@@ -682,3 +692,64 @@ def test_today_sector_metrics_do_not_backfill_a_historical_report(industry_sourc
     text = get_china_a_enhancements("600895.SS", "2026-06-29", "industry_policy")
     assert "Source unavailable: stock_sector_fund_flow_rank" in text
     assert "9.87" not in text and "123400" not in text
+    industry_sources.stock_sector_fund_flow_rank.assert_not_called()
+
+
+@pytest.mark.unit
+def test_new_year_news_skips_today_sector_only(monkeypatch, industry_sources, industry_clock):
+    from unittest.mock import Mock
+
+    from tradingagents.analysis_budget import analysis_budget_scope
+    from tradingagents.budget_preflight import apply_mainland_budget_sources
+    from tradingagents.dataflows import interface
+    from tradingagents.dataflows.config import get_config, set_config
+
+    # Still December 31 UTC, already January 1 in Shanghai.
+    industry_clock.instant = datetime(2026, 12, 31, 16, tzinfo=timezone.utc)
+    ticker = "600895.SS"
+    config = get_config()
+    config.update(china_a_enhancement_preset="all", analysis_budget_enabled=True,
+                  llm_provider="deepseek", financial_cache_only=True,
+                  market_history_mode="current", checkpoint_enabled=False)
+    config = apply_mainland_budget_sources(config, ticker=ticker, include_macro_sources=False)
+    set_config(config)
+    monkeypatch.setitem(interface.VENDOR_METHODS["get_news"], "akshare", Mock(return_value="BASE NEWS"))
+    industry_sources.stock_individual_notice_report = Mock(
+        return_value=pd.DataFrame({"公告标题": ["分红公告"], "公告日期": ["2026-12-30"]})
+    )
+    industry_sources.stock_zh_a_disclosure_report_cninfo = Mock(
+        return_value=pd.DataFrame({"公告标题": ["披露"], "公告时间": ["2026-12-31"]})
+    )
+    with analysis_budget_scope(config) as budget:
+        text = interface.route_to_vendor("get_news", ticker, "2026-12-01", "2026-12-31")
+    industry_sources.stock_sector_fund_flow_rank.assert_not_called()
+    assert budget.receipt()["admitted_attempts"] == 0
+    assert text.startswith("BASE NEWS")
+    assert "分红公告" in text and "披露" in text
+    assert "industry=半导体" in text and "title=半导体政策" in text
+    assert "Overall status: partial" in text
+    assert "Source unavailable: stock_sector_fund_flow_rank (today-only sector data)" in text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fields", [
+    {"今日涨跌幅": 9.87},
+    {"pct_change": 9.87},
+    {"涨跌幅": 9.87},
+])
+def test_sector_response_crossing_shanghai_midnight_is_unavailable(
+    industry_sources, industry_clock, fields,
+):
+    from tradingagents.dataflows.china_a_enhancements import get_china_a_enhancements
+
+    industry_clock.instant = datetime(2026, 12, 31, 15, 59, 59, tzinfo=timezone.utc)
+
+    def cross_midnight(indicator):
+        industry_clock.instant = datetime(2026, 12, 31, 16, tzinfo=timezone.utc)
+        return pd.DataFrame([{"名称": "半导体", **fields}])
+
+    industry_sources.stock_sector_fund_flow_rank.side_effect = cross_midnight
+    text = get_china_a_enhancements("600895.SS", "2026-12-31", "industry_policy")
+    industry_sources.stock_sector_fund_flow_rank.assert_called_once_with(indicator="今日")
+    assert "Source unavailable: stock_sector_fund_flow_rank (today-only sector data)" in text
+    assert "9.87" not in text and "title=半导体政策" in text
