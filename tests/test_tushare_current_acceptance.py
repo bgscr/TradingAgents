@@ -307,6 +307,87 @@ def calendar_case(requested_end=None):
                            window=window, fetch=fetch, calls=calls, ticks=ticks)
 
 
+# The SDK query must use the private requests binding from create_https_client.
+requests = None
+
+
+def test_bound_provider_uses_one_guarded_transport_for_both_calendars():
+    import json
+    from unittest.mock import Mock, patch
+
+    from tradingagents import tushare_https as tls
+    from tradingagents.picker.tushare_provider import TushareProvider
+
+    class DataApi:
+        __http_url = BASE
+
+        def __init__(self, token):
+            self.token = token
+
+        def query(self, api_name, fields="", **params):
+            # Keep the method free of closures, as required by the SDK adapter.
+            import json
+
+            import pandas as pd
+
+            params["ts_type_name"] = self.__http_url
+            response = requests.post(self.__http_url + "/" + api_name, json={
+                "api_name": api_name, "fields": fields, "params": params, "token": self.token,
+            })
+            data = json.loads(response.text)["data"]
+            return pd.DataFrame(data["items"], columns=data["fields"])
+
+    rig = calendar_case()
+    coordinator = SimpleNamespace(
+        ProviderRequestCoordinator=SimpleNamespace(
+            execute_direct_physical_request=None, execute_physical_workflow=None),
+        upstream_service_identity_for_provider=lambda name: ("test-service", name),
+    )
+    token = "SYNTHETIC_NOT_A_CREDENTIAL"
+    sdk = SimpleNamespace(pro_api=Mock(side_effect=DataApi))
+    imports = SimpleNamespace(import_module=Mock(return_value=sdk))
+    original = tls.HTTPSPost
+
+    def reply(url, payload, timeout):
+        rig.sent.append(rig.ticks[0])
+        rows = rig.rows[payload["params"]["exchange"]]
+        return 200, json.dumps({"code": 0, "data": {"fields": list(rows[0]),
+            "items": [list(row.values()) for row in rows]}}).encode()
+
+    with (patch.object(tls, "importlib", imports),
+          patch.object(tls, "HTTPSPost", wraps=original) as factory,
+          patch.object(tls, "send_once", reply)):
+        rig.guard.bind(tls, coordinator)
+        provider = TushareProvider.create(SimpleNamespace(token=token))
+        imports.import_module.assert_called_once_with("tushare")
+        sdk.pro_api.assert_called_once_with(token)
+        assert tls.HTTPSPost() is tls.HTTPSPost(calendar_gate=None) is rig.guard
+        for gate in (object(), False):
+            with pytest.raises(TypeError, match="calendar_gate"):
+                tls.create_https_client(token, calendar_gate=gate)
+        with pytest.raises(TypeError):
+            tls.HTTPSPost(None, None)
+        with pytest.raises(TypeError):
+            tls.HTTPSPost(unexpected=None)
+        assert not rig.records and not rig.sent and rig.guard.attempts == 0
+
+        def fetch(exchange, first, last):
+            return provider.fetch_range(
+                "trade_cal", exchange=exchange, start_date=first.strftime("%Y%m%d"),
+                end_date=last.strftime("%Y%m%d"),
+                request_executor=lambda endpoint, request: rig.guard.ticketed(endpoint, request)(),
+            ).to_dict(orient="records")
+
+        assert discover_session(rig.guard, fetch) == date(2026, 10, 9)
+        factory.assert_called_once_with()
+        assert rig.guard.attempts == 2 and rig.sent == [0.0, 1.5]
+        assert [event["kind"] for event in rig.records] == [
+            "physical_attempt", "physical_attempt", "calendar_selected",
+        ]
+        assert token not in repr(rig.records)
+    assert tls.HTTPSPost is original
+
+
 @pytest.mark.parametrize("explicit", [None, date(2026, 10, 8)])
 def test_discovery_checks_both_full_calendars_before_selecting_end(explicit):
     rig = calendar_case(explicit)
