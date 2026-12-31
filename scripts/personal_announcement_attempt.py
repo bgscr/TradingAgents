@@ -23,7 +23,6 @@ PRODUCER_COMMIT = "222239c22e964170abc2f68e9db75a7416a329f4"
 SOURCE_SHA256 = "1f25d3a2d83b04e467ba875c040e7c68eab81932adca45588887ca9a34d5dd78"
 TICKET = re.compile(r"([0-9a-f]{32})\.([0-9a-f]{64})")
 TERMINALS = {"ok", "timeout", "unavailable", "invalid_response", "budget_exhausted"}
-OFFSET = re.compile(r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z")
 NON_VERSIONS = {
     "current", "head", "latest", "n-a", "na", "none", "null",
     "unavailable", "undefined", "unknown", "unspecified", "unversioned",
@@ -53,11 +52,8 @@ def valid_version(value):
     return isinstance(value, str) and TOKEN.fullmatch(value) and value.casefold() not in NON_VERSIONS
 
 
-def announcement_timestamp(value):
-    # fromisoformat normalizes overflowed offset minutes into the next hour.
-    if not isinstance(value, str) or not OFFSET.search(value):
-        raise InvalidEvidence("imprecise_time")
-    return timestamp(value)
+# Keep the announcement API and the v1 reviewer on a single strict parser.
+announcement_timestamp = timestamp
 
 
 def candidate_id(ticker, record):
@@ -81,8 +77,8 @@ def checked_locators(store, result, request):
         return {}, None
     if not isinstance(checksum, str) or not re.fullmatch("[0-9a-f]{64}", checksum):
         raise ValueError("locator_digest")
-    raw = store.read_bytes(
-        f".myagentsearch/attempts/{result['attempt']}/locators.json", maximum=16 * 1024
+    raw = request.read(
+        store, f".myagentsearch/attempts/{result['attempt']}/locators.json", maximum=16 * 1024
     )
     if raw is None or digest(raw) != checksum:
         raise ValueError("locator_digest")
@@ -128,7 +124,7 @@ def read_attempt(root, request, ticket):
         raise ValueError("attempt_ticket")
     attempt, checksum = match.groups()
     with ReportStore(root) as store:
-        raw = store.read_bytes(f".myagentsearch/attempts/{attempt}/result.json", maximum=8192)
+        raw = request.read(store, f".myagentsearch/attempts/{attempt}/result.json", maximum=8192)
         if raw is None or digest(raw) != checksum:
             raise ValueError("attempt_digest")
         result = decode_json(raw)
@@ -165,12 +161,15 @@ def read_attempt(root, request, ticket):
         # Exclusive create is also the arbiter when two Full runs arrive concurrently.
         claim = f".supplement-claims/{attempt}.json"
         owner = json.dumps([request.run_id, checksum], separators=(",", ":")).encode("ascii")
-        recorded = store.read_bytes(claim, maximum=256)
-        if recorded is None:
+        recorded = request.read(store, claim, maximum=256)
+        if recorded is None and not request.recovering:
+            # Pin the parent first. Creating it can itself exhaust the discovery budget.
+            store.directory(".supplement-claims")
+            request.check_time()
             try:
                 store.write_bytes(claim, owner)
             except FileExistsError:
-                recorded = store.read_bytes(claim, maximum=256)
+                recorded = request.read(store, claim, maximum=256)
                 if recorded != owner:
                     raise ValueError("attempt_used") from None
         elif recorded != owner:
@@ -179,6 +178,7 @@ def read_attempt(root, request, ticket):
             # Retain ReportStore's pinned descriptors, also on an idempotent retry.
             os.fsync(store.directory(".supplement-claims", create=False))
             os.fsync(store.directory())
+        request.check_time()
     return result, times, response_sha256
 
 

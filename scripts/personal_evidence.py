@@ -9,7 +9,12 @@ from zoneinfo import ZoneInfo
 REVISION = "bd64360044bdbca6f2a16c2aa30c71ba810a7ef4"
 MAX_CANDIDATES = 12
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
-TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)", re.ASCII)
+# datetime.fromisoformat silently carries overflowed offset minutes into the hour.
+TIME = re.compile(
+    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+    re.ASCII,
+)
 # Exact HTTPS origins and paths. Display references only, never fetch these URLs.
 SOURCE = re.compile(
     r"https://(?:(?P<sse>www\.sse\.com\.cn)/disclosure/"

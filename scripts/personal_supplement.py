@@ -2,7 +2,8 @@
 
 import re
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -25,6 +26,19 @@ from tradingagents.report_storage import ReportStore
 
 RELATIVE = "appendices/supplement-evidence-v1"
 MAX_PACKET_BYTES = 256 * 1024
+SUPPLEMENT_SECONDS = 4
+RESERVE_SECONDS = 1
+
+
+def _no_deadline():
+    """Standalone replay and protocol checks have no Full session clock."""
+
+
+def _read(store, path, maximum, check_time):
+    check_time()
+    raw = store.read_bytes(path, maximum=maximum)
+    check_time()
+    return raw
 
 
 @dataclass(frozen=True)
@@ -34,6 +48,11 @@ class DiscoveryRequest:
     session: str
     start: str
     cutoff: str
+    check_time: Callable[[], None] = field(default=_no_deadline, repr=False, compare=False)
+    recovering: bool = False
+
+    def read(self, store, path, *, maximum):
+        return _read(store, path, maximum, self.check_time)
 
 
 def candidate_ids(value):
@@ -51,7 +70,7 @@ def discover(request, root):
     """Read-only file boundary for a separately supplied, pinned candidate producer."""
     path = f".myagentsearch/{request.ticker}/{request.session}/candidates.json"
     with ReportStore(root) as store:
-        raw = store.read_bytes(path, maximum=8192)
+        raw = request.read(store, path, maximum=8192)
     if raw is None:
         raise FileNotFoundError
     feed = decode_json(raw)
@@ -69,7 +88,7 @@ def discover(request, root):
     return candidate_ids(feed["candidates"]), digest(raw)
 
 
-def core_binding(store, receipt, *, finite_json_only=False):
+def core_binding(store, receipt, *, finite_json_only=False, check_time=_no_deadline):
     if finite_json_only:
         from tradingagents.dataflows.bank_identity_snapshot import (
             json_bytes as canonical_json_bytes,
@@ -82,16 +101,16 @@ def core_binding(store, receipt, *, finite_json_only=False):
         and receipt["status"] == "completed"
         and receipt["report_written"] is True
         and receipt["usage_final"] is True
-        and decode_json(store.read_bytes("status.json", maximum=256 * 1024)) == receipt
+        and decode_json(_read(store, "status.json", 256 * 1024, check_time)) == receipt
     ):
         raise ValueError("unsealed_core")
     report = receipt["report_relative_path"]
     match = re.fullmatch(r"(report/report_exports/([0-9a-f]{32})/)complete_report\.md", report)
     if not match:
         raise ValueError("export_path")
-    manifest = decode_json(store.read_bytes(match[1] + "manifest.json", maximum=128 * 1024))
-    audit = decode_json(store.read_bytes("report/decision-audit.json", maximum=8 * 1024 * 1024))
-    checksum = digest(store.read_bytes(report, maximum=4 * 1024 * 1024))
+    manifest = decode_json(_read(store, match[1] + "manifest.json", 128 * 1024, check_time))
+    audit = decode_json(_read(store, "report/decision-audit.json", 8 * 1024 * 1024, check_time))
+    checksum = digest(_read(store, report, 4 * 1024 * 1024, check_time))
     content_id, export_id = manifest.pop("content_id"), manifest.pop("export_id")
     audit_hash = audit.pop("audit_sha256")
     if not (
@@ -115,19 +134,20 @@ def core_binding(store, receipt, *, finite_json_only=False):
     }
 
 
-def pinned_packet(root, directory, checksum):
+def pinned_packet(root, directory, checksum, *, check_time=_no_deadline):
     if not re.fullmatch("[0-9a-f]{64}", checksum):
         raise ValueError("packet_digest")
     # Open an existing fixed child of the current personal report root. No path from the packet.
+    check_time()
     with ReportStore(root) as store:
-        raw = store.read_bytes(f"{directory}/{checksum}.json", maximum=MAX_PACKET_BYTES)
+        raw = _read(store, f"{directory}/{checksum}.json", MAX_PACKET_BYTES, check_time)
     if raw is None or digest(raw) != checksum:
         raise ValueError("packet_digest")
     return decode_json(raw)
 
 
 def reviewed_packet(root, checksum, request):
-    packet = pinned_packet(root, ".supplement-replay", checksum)
+    packet = pinned_packet(root, ".supplement-replay", checksum, check_time=request.check_time)
     if not (
         type(packet) is dict
         and set(packet) == {"contract", "revision", "ticker", "session", "candidates", "originals"}
@@ -146,7 +166,7 @@ def reviewed_packet(root, checksum, request):
 def reviewed_originals(root, checksum, request, attempt, selected):
     if not checksum:
         return {}
-    packet = pinned_packet(root, ".supplement-originals", checksum)
+    packet = pinned_packet(root, ".supplement-originals", checksum, check_time=request.check_time)
     fields = {"contract", "ticker", "session", "originals"}
     contract = "personal-reviewed-originals.v1"
     if attempt is not None:
@@ -167,7 +187,7 @@ def reviewed_originals(root, checksum, request, attempt, selected):
     return packet["originals"]
 
 
-def collect(root, request, replay_sha256, originals_sha256, check_time, *, ticket=None):
+def collect(root, request, replay_sha256, originals_sha256, *, ticket=None):
     details = {}
     catalog_times = {}
     attempt = None
@@ -195,11 +215,12 @@ def collect(root, request, replay_sha256, originals_sha256, check_time, *, ticke
             }
             if result["status"] != "ok":
                 return {**details, "status": result["status"]}
+        request.check_time()
         originals = reviewed_originals(root, originals_sha256, request, attempt, ids)
     records, rejected = [], []
     bounds = window(request.session)
     for identifier in ids:
-        check_time()
+        request.check_time()
         try:
             if attempt and identifier not in originals:
                 raise InvalidEvidence("reviewed_original_missing")
@@ -257,22 +278,28 @@ def plain_text(appendix):
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def _pointer(appendix, raw):
+    return {
+        "status": appendix["status"],
+        "path": f"{RELATIVE}/evidence.json",
+        "text_path": f"{RELATIVE}/appendix.txt",
+        "sha256": digest(raw),
+    }
+
+
 def publish(folder, receipt, appendix, check_time):
     from tradingagents.terminal_contract import canonical_json_bytes
 
     rendered = plain_text(appendix)
     raw = canonical_json_bytes({**appendix, "files": {"appendix.txt": digest(rendered)}})
     expected = {"evidence.json": raw, "appendix.txt": rendered}
-    pointer = {
-        "status": appendix["status"],
-        "path": f"{RELATIVE}/evidence.json",
-        "text_path": f"{RELATIVE}/appendix.txt",
-        "sha256": digest(raw),
-    }
+    pointer = _pointer(appendix, raw)
     if "supplement_evidence" in receipt and receipt["supplement_evidence"] != pointer:
         raise ValueError("conflicting_appendix")
+    check_time()
     with ReportStore(folder) as owner:
         exists = owner.inspect(RELATIVE) is not None
+        check_time()
         owner.directory("appendices")
     if not exists:
         # The published pilot uses a same-volume directory rename under the run's single writer.
@@ -281,20 +308,41 @@ def publish(folder, receipt, appendix, check_time):
             stage = Path(work) / "ready"
             with ReportStore(stage) as staged:
                 for name, data in expected.items():
+                    check_time()
                     staged.write_bytes(name, data)
+                check_time()
+            destination = local_path(folder / RELATIVE)
             check_time()
-            stage.rename(local_path(folder / RELATIVE))
+            stage.rename(destination)
+    check_time()
     with ReportStore(folder) as owner:
         for name, data in expected.items():
-            if owner.read_bytes(f"{RELATIVE}/{name}", maximum=MAX_PACKET_BYTES) != data:
+            if _read(owner, f"{RELATIVE}/{name}", MAX_PACKET_BYTES, check_time) != data:
                 raise ValueError("conflicting_appendix")
     if "supplement_evidence" not in receipt:
+        updated = canonical_json_bytes({**receipt, "supplement_evidence": pointer})
         check_time()
-        write_local(
-            folder / "status.json",
-            canonical_json_bytes({**receipt, "supplement_evidence": pointer}),
-        )
+        write_local(folder / "status.json", updated)
     return pointer
+
+
+def _previous_appendix(store, receipt, ticket, check_time):
+    # A rename can succeed before the status update. Never acquire a new
+    # ticket for an existing appendix, even if the receipt wasn't updated.
+    check_time()
+    if store.inspect(RELATIVE) is None:
+        if "supplement_evidence" in receipt:
+            raise ValueError("missing_appendix")
+        return None
+    raw = _read(store, f"{RELATIVE}/evidence.json", MAX_PACKET_BYTES, check_time)
+    prior = decode_json(raw)
+    if "supplement_evidence" in receipt and receipt["supplement_evidence"] != _pointer(prior, raw):
+        raise ValueError("conflicting_appendix")
+    if ticket and ticket.split(".") != [
+        prior.get("selected_attempt"), prior.get("selected_result_sha256")
+    ]:
+        raise ValueError("conflicting_appendix")
+    return prior
 
 
 def attach(
@@ -309,8 +357,8 @@ def attach(
     wall_deadline,
 ):
     """Single writer, after the original terminal receipt is durable and credentials scope closed."""
-    limit = min(deadline - 1, time.monotonic() + 4)
-    wall_limit = wall_deadline - 1
+    limit = min(deadline - RESERVE_SECONDS, time.monotonic() + SUPPLEMENT_SECONDS)
+    wall_limit = min(wall_deadline - RESERVE_SECONDS, time.time() + SUPPLEMENT_SECONDS)
 
     def check_time():
         if time.monotonic() >= limit or time.time() >= wall_limit:
@@ -318,7 +366,10 @@ def attach(
 
     def discovery_time():
         # Leave one second inside the supplement allocation to publish a timed-out discovery.
-        if time.monotonic() >= limit - 1 or time.time() >= wall_limit - 1:
+        if (
+            time.monotonic() >= limit - RESERVE_SECONDS
+            or time.time() >= wall_limit - RESERVE_SECONDS
+        ):
             raise TimeoutError
 
     try:
@@ -327,22 +378,27 @@ def attach(
         check_time()
         folder = root / receipt["run_id"]
         with ReportStore(folder) as store:
-            core = core_binding(store, receipt)
+            core = core_binding(store, receipt, check_time=check_time)
+            prior = _previous_appendix(store, receipt, ticket, check_time)
+            check_time()
         session = receipt["exchange_session"]
         start, close = window(session)
         request = DiscoveryRequest(
-            folder.name, symbol(receipt["ticker"]), session, start.isoformat(), close.isoformat()
+            folder.name, symbol(receipt["ticker"]), session, start.isoformat(), close.isoformat(),
+            check_time=discovery_time, recovering=prior is not None,
         )
         check_time()
         attempts = receipt.get("admitted_attempts")
-        if type(attempts) is not int or not 0 <= attempts < maximum:
+        # Recover a local timeout without replaying discovery. Producer
+        # timeouts have a separate provenance and an existing claim.
+        if prior is not None and prior["status"] == "timeout" and "producer_status" not in prior:
+            result = {"status": "timeout"}
+        elif type(attempts) is not int or not 0 <= attempts < maximum:
             result = {"status": "budget_exhausted"}
         else:
             try:
                 discovery_time()
-                result = collect(
-                    root, request, replay_sha256, originals_sha256, discovery_time, ticket=ticket
-                )
+                result = collect(root, request, replay_sha256, originals_sha256, ticket=ticket)
                 discovery_time()
             except TimeoutError:
                 result = {"status": "timeout"}
