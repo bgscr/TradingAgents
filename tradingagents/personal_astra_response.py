@@ -168,6 +168,26 @@ def _tool_output(output):
     return output
 
 
+def _valid_tool_call(item):
+    """Keep malformed nested arguments local to the tool check."""
+    if not (
+        type(item) is dict
+        and item.get("type") == "function_call"
+        and item.get("status") == "completed"
+        and set(item) <= {"id", "type", "name", "arguments", "status", "call_id"}
+        and type(item.get("name")) is str
+        and item["name"].strip()
+        and type(item.get("call_id")) is str
+        and item["call_id"].strip()
+        and type(item.get("arguments")) is str
+    ):
+        return False
+    try:
+        return type(_decode(item["arguments"])) is dict
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return False
+
+
 def assess(raw: bytes, expect: Contract, lookup: bytes | None = None) -> Assessment:
     """Project a strict JSON body into bounded categories without retaining text or IDs."""
     try:
@@ -291,18 +311,8 @@ def _classify(obj, expect, lookup):
         unknown.append("completion")
     elif expect.required_calls and (
         len(output) != len(expect.required_calls)
-        or not all(
-            type(x) is dict
-            and x.get("type") == "function_call"
-            and x.get("status") == "completed"
-            and set(x) <= {"id", "type", "name", "arguments", "status", "call_id"}
-            and type(x.get("call_id")) is str
-            and x["call_id"].strip()
-            and type(x.get("arguments")) is str
-            and type(_decode(x["arguments"])) is dict
-            for x in output
-        )
-        or {x.get("name") for x in output} != set(expect.required_calls)
+        or not all(_valid_tool_call(item) for item in output)
+        or {x["name"] for x in output} != set(expect.required_calls)
         or len({x["call_id"] for x in output}) != len(output)
     ):
         unknown.append("tool_envelope")

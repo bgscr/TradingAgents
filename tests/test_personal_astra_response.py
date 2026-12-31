@@ -38,6 +38,17 @@ def classify(doc, contract=QUICK, lookup=None):
     return assess(json.dumps(doc).encode(), contract, lookup)
 
 
+def tool_call(**changes):
+    return {
+        "type": "function_call",
+        "status": "completed",
+        "call_id": SENSITIVE,
+        "name": "first",
+        "arguments": "{}",
+        **changes,
+    }
+
+
 class ResponseTests(unittest.TestCase):
     def test_complete_body_is_only_an_envelope_decision(self):
         result = classify(envelope())
@@ -221,6 +232,49 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(classify(doc, required).status, "complete")
         encrypted["summary"] = [SENSITIVE]
         self.assertIn("tool_envelope", classify(doc, required).unknowns)
+
+    def test_nested_arguments_do_not_erase_storage_conflict(self):
+        required = replace(QUICK, required_calls=("first",))
+        doc = dict(envelope(), store=True, output=[tool_call(arguments="{" + SENSITIVE)])
+        result = classify(doc, required)
+        self.assertEqual(result.status, "conflict")
+        self.assertEqual(result.conflicts, ("store",))
+        self.assertEqual(result.unknowns, ("tool_envelope",))
+        self.assertEqual(result.usage, SafeUsage(1025, 17, 1042, 15, 0, 0))
+        self.assertNotIn(SENSITIVE, json.dumps(asdict(result)))
+
+    def test_unhashable_tool_name_does_not_erase_tier_or_usage_checks(self):
+        required = replace(QUICK, required_calls=("first",))
+        doc = dict(envelope(32), service_tier="priority", output=[tool_call(name=[SENSITIVE])])
+        result = classify(doc, required)
+        self.assertEqual(result.status, "conflict")
+        self.assertEqual(result.conflicts, ("service_tier",))
+        self.assertEqual(result.unknowns, ("tool_envelope", "usage_counts"))
+        self.assertEqual(result.usage.input_tokens, 32)
+        self.assertNotIn(SENSITIVE, repr(result))
+
+    def test_malformed_tool_alone_cannot_pass_or_expose_private_content(self):
+        required = replace(QUICK, required_calls=("first",))
+        for changes in (
+            {"arguments": "{"}, {"arguments": '{"a":1,"a":2}'}, {"arguments": '{"x":NaN}'},
+            {"arguments": "[" * 1500 + "]" * 1500}, {"arguments": {SENSITIVE: 1}},
+            {"name": [SENSITIVE]}, {"name": {SENSITIVE: 1}}, {"name": " "},
+            {"call_id": [SENSITIVE]}, {"call_id": " "},
+        ):
+            with self.subTest(field=next(iter(changes))):
+                result = classify(dict(envelope(), output=[tool_call(**changes)]), required)
+                self.assertEqual((result.status, result.conflicts), ("unknown", ()))
+                self.assertEqual(result.unknowns, ("tool_envelope",))
+                self.assertEqual(result.provider_status, "completed")
+                self.assertEqual(result.usage.total_tokens, 1042)
+                self.assertNotIn(SENSITIVE, json.dumps(asdict(result)))
+
+    def test_valid_arguments_are_accepted_without_echoing_their_content(self):
+        required = replace(QUICK, required_calls=("first",))
+        call = tool_call(arguments=json.dumps({"field": SENSITIVE}))
+        result = classify(dict(envelope(), output=[call]), required)
+        self.assertEqual((result.status, result.reasons), ("complete", ()))
+        self.assertNotIn(SENSITIVE, repr(result))
 
     def test_expected_settings_must_be_unambiguous(self):
         for changes in (
