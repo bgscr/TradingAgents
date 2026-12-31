@@ -18,11 +18,31 @@ Preserve reviewed snapshots, historical evidence, sealed inventories and packets
 
 ## Delegation and review
 
-Only the primary agent delegates: at most **one writing subagent and one read-only subagent** concurrently. Subagents never spawn subagents. Assign disjoint write ownership, tell writers they share the worktree, and retain synthesis, conflict resolution and final communication in the primary agent.
+Only the primary agent delegates. Each primary session may run **up to 16 concurrent subagents**, counting any writing subagent and excluding the primary. Use only as many as independent tasks warrant, subject to the effective client and session limits. Subagents never spawn subagents. The primary retains synthesis, conflict resolution and final communication.
 
-Select the single most-specific role by `.codex/agents/*.toml`. Those files declare role/model/effort/sandbox intent; verify the loaded role and effective permissions in the actual session. Independent worktrees and external directories need their own configuration check. Read-only roles must not edit or invoke mutating tools, even if a tool is available. Pass the concrete scope, current limits and evidence paths to each delegate. Model/effort choices do not change execution or review requirements.
+Select the single most-specific role for each assignment from `.codex/agents/*.toml`. Verify the loaded role and effective permissions in the actual session, including configuration in any separate worktree or external directory. Identify the shared worktree, scope, limits and evidence paths for each delegate. Model and effort choices do not change execution or review requirements.
 
-Small localized edits may be self-reviewed. High-risk or cross-module changes require an independent read-only `reviewer`: check Spec compliance, then code quality, evidence/security boundaries and relevant regression coverage. When a task/skill requires independent Standards and Spec reviews, use separate reviewers with separate contexts, **sequentially** to respect the concurrency cap. Keep both reports; one axis cannot substitute for the other. Findings are `Critical`, `Important` or `Minor`, with file/evidence references. Delegates return files analyzed/modified, findings or changes, and verification/limitations.
+### Shared worktree and write access
+
+- **Share the existing project worktree across all windows by default.** Never create worktrees, extra clones, separate repositories or per-agent branches just to run agents in parallel. Subagents must not create their own workspaces or branches. Existing remote topic branches and explicitly authorized PR branches need no extra local worktree.
+- All windows sharing a worktree must agree on one coordinating primary and **at most one active writer**. The coordinator names the writer and scope. When a primary writes, no subagent may write. Everyone else stays read-only, even for different files. Before naming a successor, confirm the writer has stopped and reconcile outstanding changes against the current HEAD and diff. If ownership is unclear, pause writes.
+- Readers may analyze a stable revision in parallel using `git show`, read-only GitHub content or a frozen diff, and return text suggestions or test plans. Never edit, run tests or workloads, invoke mutating tools, update generated state, caches or indexes, or trigger external side effects in a read-only role.
+- The coordinator plans tests and publication across all windows. Only the designated writer may run authorized tests or perform authorized Git writes, pushes, PR updates and releases. Serialize conflicting access to shared caches, databases, outputs, branches and publication targets, even across worktrees. All data, network, paid access, budget, diagnostic and authorization limits still apply across agents.
+- After the required checks and reviews pass, the authorized writer should commit and push only the stage's changes. Skip empty commits.
+
+### Worktree exceptions and closeout
+
+- Obtain explicit user authorization for any extra worktree, clone, repository or per-agent branch. Before creation, record the purpose, sole owner, absolute path, branch, base SHA, acceptance and exit conditions, whether a PR is needed and the cleanup plan in the existing discussion or handoff.
+- At each stage the coordinator checks the worktree list and reports each extra worktree's path, branch, owner, status and next step. At closeout, check for uncommitted, untracked and unpushed work and verify remote commits and PR status. Keep an owner until resolved. If verification is unavailable, report the gap and retain the work.
+- Arrange authorized cleanup only after merge or confirmed abandonment and verification that no work would be lost. Never force cleanup or infer permission to delete a branch. Track the owner and disposition of temporary non-Git test output directories too. Existing permissions still govern their creation and removal.
+
+### Independent review
+
+Small localized edits may be self-reviewed. High-risk or cross-module changes require an independent read-only `reviewer` to check Spec compliance, then code quality, evidence/security boundaries and relevant regression coverage.
+
+When a task or skill requires independent Standards and Spec reviews, assign separate read-only reviewers with separate contexts to the same frozen commit or diff. They may run in parallel when capacity and the governing contract allow. Identify the snapshot in both reports and retain each separately. Neither review replaces the other. If the writer changes the reviewed material, recheck affected conclusions against the updated snapshot before relying on them.
+
+Findings are `Critical`, `Important` or `Minor`, with file/evidence references. Delegates return files analyzed/modified, findings or changes, and verification/limitations.
 
 ## Verification
 
