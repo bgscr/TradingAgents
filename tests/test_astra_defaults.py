@@ -1,8 +1,15 @@
 """General OpenAI defaults, checked at the serialized HTTP request boundary."""
 
+import asyncio
 import json
+import platform
+import socket
+import subprocess
+import sys
+from contextlib import closing
+from importlib import import_module
+from importlib.util import find_spec
 
-import httpx
 import pytest
 
 from tradingagents.analysis_budget import validate_budget_config
@@ -12,6 +19,80 @@ from tradingagents.llm_clients.model_catalog import get_model_options
 from tradingagents.llm_clients.openai_client import OpenAIClient
 
 MODEL = "gpt-6.3-astra"
+_HTTP_FAMILIES = tuple(import_module(name) for name in ("httpx", "httpx2") if find_spec(name))
+
+
+class _OfflineAttempt(BaseException):
+    """Escape provider retry handlers if a fake is missing."""
+
+
+def _deny_io(*args, **kwargs):
+    raise _OfflineAttempt("Astra tests forbid network and subprocesses")
+
+
+def _deny_transport(*args, **kwargs):
+    raise _OfflineAttempt("unmocked HTTP transport")
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    # Windows may need a loopback connect to create asyncio's wakeup socketpair.
+    # Build it first so we never have to allow arbitrary loopback connections.
+    with closing(asyncio.new_event_loop()) as loop:
+        for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getnameinfo"):
+            monkeypatch.setattr(socket, name, _deny_io)
+        for name in ("connect", "connect_ex", "sendto", "sendmsg"):
+            if hasattr(socket.socket, name):
+                monkeypatch.setattr(socket.socket, name, _deny_io)
+        # The SDK's platform header can spawn uname. Keep even that probe in-process.
+        monkeypatch.setattr(platform, "platform", lambda: platform.system())
+        # A fresh interpreter could lose the patches. These tests need no children.
+        monkeypatch.setattr(subprocess, "Popen", _deny_io)
+        for family in _HTTP_FAMILIES:
+            monkeypatch.setattr(family.HTTPTransport, "handle_request", _deny_transport)
+            monkeypatch.setattr(family.AsyncHTTPTransport, "handle_async_request", _deny_transport)
+        yield loop
+
+
+def _mock_transport(monkeypatch, receive, *, asynchronous=False):
+    # Both families can be installed. Match the response to the actual transport.
+    for family in _HTTP_FAMILIES:
+        def handle(transport, request, *, http=family):
+            assert request.method == "POST"
+            assert str(request.url) == "https://api.openai.com/v1/responses"
+            return http.Response(200, json=receive(request))
+
+        async def async_handle(transport, request, *, send=handle):
+            return send(transport, request)
+
+        if asynchronous:
+            monkeypatch.setattr(family.AsyncHTTPTransport, "handle_async_request", async_handle)
+        else:
+            monkeypatch.setattr(family.HTTPTransport, "handle_request", handle)
+
+
+def test_missing_fake_is_blocked_before_dns(offline):
+    async def attempt(http, req):
+        async with http.AsyncHTTPTransport() as transport:
+            await transport.handle_async_request(req)
+
+    for family in _HTTP_FAMILIES:
+        request = family.Request("POST", "https://unmocked.invalid/")
+        with family.HTTPTransport() as transport, pytest.raises(_OfflineAttempt, match="unmocked HTTP transport"):
+            transport.handle_request(request)
+
+        with pytest.raises(_OfflineAttempt, match="unmocked HTTP transport"):
+            offline.run_until_complete(attempt(family, request))
+
+
+def test_network_and_child_fallbacks_are_blocked():
+    with pytest.raises(_OfflineAttempt):
+        socket.getaddrinfo(None, None)
+    for connect in (socket.socket.connect, socket.socket.connect_ex):
+        with pytest.raises(_OfflineAttempt):
+            connect(None, ("192.0.2.1", 443))
+    with pytest.raises(_OfflineAttempt):
+        subprocess.run([sys.executable, "-I", "-S", "-c", "pass"], env={}, check=True)
 
 
 @pytest.fixture
@@ -39,20 +120,18 @@ def test_menu_defaults(lane, legacy):
 def test_native_pair_on_wire(native, monkeypatch, override, limit):
     sent = []
 
-    def receive(transport, request):
-        assert request.method == "POST"
-        assert str(request.url) == "https://api.openai.com/v1/responses"
+    def receive(request):
         sent.append(json.loads(request.content))
-        return httpx.Response(200, json={
+        return {
             "id": "resp_test", "object": "response", "created_at": 1,
             "model": MODEL, "status": "completed", "service_tier": "default",
             "output": [{"id": "msg_test", "type": "message", "role": "assistant",
                         "status": "completed", "content": [
                             {"type": "output_text", "text": "OK", "annotations": []}
                         ]}],
-        })
+        }
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    _mock_transport(monkeypatch, receive)
     native.update(openai_reasoning_effort=override, llm_max_output_tokens=limit)
     graph = TradingAgentsGraph(config=native, selected_analysts=["market"])
     for client in (graph.quick_thinking_llm, graph.deep_thinking_llm):
@@ -109,18 +188,18 @@ def _response(output, status="completed"):
             "model": MODEL, "status": status, "output": output}
     if status == "incomplete":
         body["incomplete_details"] = {"reason": "max_output_tokens"}
-    return httpx.Response(200, json=body)
+    return body
 
 
 @pytest.mark.parametrize("status", ["incomplete", "failed", None])
 def test_unfinished_response_never_dispatches_a_parseable_call(native, monkeypatch, status):
     attempts = []
 
-    def receive(transport, request):
+    def receive(request):
         attempts.append(request.method)
         return _response([_call("example", "one")], status)
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    _mock_transport(monkeypatch, receive)
     client = OpenAIClient(MODEL, provider="openai").get_llm()
     with pytest.raises(RuntimeError, match="openai_response_incomplete"):
         client.invoke("Synthetic request")
@@ -129,15 +208,15 @@ def test_unfinished_response_never_dispatches_a_parseable_call(native, monkeypat
 
 @pytest.mark.parametrize("field", ["call", "incomplete_details"])
 def test_completed_envelope_cannot_hide_truncation(native, monkeypatch, field):
-    def receive(transport, request):
-        body = _response([_call("example", "one")]).json()
+    def receive(request):
+        body = _response([_call("example", "one")])
         if field == "call":
             body["output"][0]["status"] = "incomplete"
         else:
             body["incomplete_details"] = {"reason": "max_output_tokens"}
-        return httpx.Response(200, json=body)
+        return body
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    _mock_transport(monkeypatch, receive)
     with pytest.raises(RuntimeError, match="openai_response_incomplete"):
         OpenAIClient(MODEL, provider="openai").get_llm().invoke("Synthetic request")
 
@@ -149,7 +228,7 @@ def test_tool_history_respects_analyst_filter_and_preserves_reasoning(native, mo
 
     sent = []
 
-    def receive(transport, request):
+    def receive(request):
         sent.append(json.loads(request.content))
         if len(sent) == 1:
             return _response([
@@ -161,7 +240,7 @@ def test_tool_history_respects_analyst_filter_and_preserves_reasoning(native, mo
                                {"type": "output_text", "text": "OK", "annotations": []}
                            ]}])
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    _mock_transport(monkeypatch, receive)
     llm = OpenAIClient(MODEL, provider="openai").get_llm()
     prompt = HumanMessage("Synthetic request")
     response = llm.invoke([prompt])
@@ -225,25 +304,19 @@ def _text_item(status):
 
 @pytest.mark.parametrize("status", ["completed", "incomplete", "in_progress", None])
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_message_status_before_text_conversion(native, monkeypatch, status, asynchronous):
-    import asyncio
-
+def test_message_status_before_text_conversion(native, monkeypatch, offline, status, asynchronous):
     attempts = []
 
-    def receive(transport, request):
+    def receive(request):
         attempts.append(request.method)
         return _response([_text_item(status)])
 
-    async def async_receive(transport, request):
-        return receive(transport, request)
-
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", async_receive)
+    _mock_transport(monkeypatch, receive, asynchronous=asynchronous)
     llm = OpenAIClient(MODEL, provider="openai").get_llm()
 
     def invoke():
         if asynchronous:
-            return asyncio.run(llm.ainvoke("Synthetic request"))
+            return offline.run_until_complete(llm.ainvoke("Synthetic request"))
         return llm.invoke("Synthetic request")
 
     if status == "completed":
@@ -270,7 +343,7 @@ def test_invalid_report_draft_only_includes_visible_text(native, monkeypatch, ha
     output.append(report)
     attempts = []
 
-    def receive(transport, request):
+    def receive(request):
         attempts.append(request.method)
         return _response(output)
 
@@ -283,7 +356,7 @@ def test_invalid_report_draft_only_includes_visible_text(native, monkeypatch, ha
             assert marker not in prompt
         raise DraftChecked
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    _mock_transport(monkeypatch, receive)
     monkeypatch.setattr(submission, "invoke_required_structured", check_draft)
     question = HumanMessage("Synthetic request")
     response = OpenAIClient(MODEL, provider="openai").get_llm().invoke([question])

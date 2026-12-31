@@ -2,9 +2,11 @@
 
 ## Current handoff
 
-**2026-12-31 · Personal Full remains blocked.** The coordinating primary should first verify the branch against the reviewed `main` snapshot [`fdedd2b`](https://github.com/bgscr/TradingAgents/commit/fdedd2b12b181e6ac9a1f89643f97e9ab2620e66). The December 31 close alone does not qualify the data. Check source identity, calendar coverage and price freshness and continuity. Reconcile the prior daily-price attempt (counted locally, delivery unknown) and OpenAI call against retained records. Missing receipts do not rule out delivery. **Do not repeat either request, fetch overlapping data or launch live Full.**
+**2026-12-31 · Personal Full remains blocked.** [#42](https://github.com/bgscr/TradingAgents/pull/42) and [#41](https://github.com/bgscr/TradingAgents/pull/41) merged. Stage B builds on [`d451e24`](https://github.com/bgscr/TradingAgents/commit/d451e249d9d02a50ae71ce3e9cac2f95c2fca34b) and covers offline route checks and receipts only. The coordinating primary should verify its review and merge status before considering budget and client integration in stage C. Graph and launcher work belongs to stage D.
 
-The [December 31 entry in the stage history](#stage-history) lists open reviews and evidence gaps. Start a new window with this summary and the private handoff based on the [task template](task-handoff.md) for the active task. Load only the evidence needed for the next check.
+The December 31 close alone does not qualify the data. Verify source identity, calendar coverage, price freshness and continuity. Keep stale or unreviewed caches out of personal runs. Reconcile the daily-price attempt (counted locally, delivery unknown) and the earlier OpenAI contract conflict from retained evidence only. Missing receipts do not rule out delivery. **Do not repeat either request, fetch overlapping data or launch live Full.**
+
+Start the next window with the [stage history](#stage-history) and the relevant private [task handoff](task-handoff.md). Load only the evidence needed for the next check.
 
 ## How to maintain this log
 
@@ -35,3 +37,10 @@ The [December 31 entry in the stage history](#stage-history) lists open reviews 
 - **Live evidence.** One earlier OpenAI probe returned HTTP 200 but failed the application contract. The cause and usage remain unknown. This was not a live Full run. [#41](https://github.com/bgscr/TradingAgents/pull/41) is a draft. Independent review found that the classifier can drop an explicit conflict. The proposed fix remains unverified.
 - **Synthetic evidence.** Prior checks reported 41 passes for the second group of database path safeguards. The existing cache compatibility manifest has a source digest mismatch. Publication remains blocked.
 - **Owner and next step.** The coordinating primary should reconcile retained evidence and verify each candidate at its actual HEAD. This documentation update involved no business tests or live model or data requests.
+
+### 2026-12-31 · Personal OpenAI routing and transport diagnostics (stage B)
+
+- **Baseline.** [#42](https://github.com/bgscr/TradingAgents/pull/42) (`e2083b7`) recorded the previous handoff. [#41](https://github.com/bgscr/TradingAgents/pull/41) then merged at [`d451e24`](https://github.com/bgscr/TradingAgents/commit/d451e249d9d02a50ae71ce3e9cac2f95c2fca34b), retaining explicit conflicts in the Astra classifier. That snapshot has profile selection and envelope checks but no independent personal route check or HTTP receipt. The earlier live conflict and usage remain unexplained.
+- **Scope.** Check explicit personal Full profiles against the fixed official HTTPS base, classify structured limit errors and project foreground Astra observations into content-free receipts. HTTP status, envelope findings and usage observations have separate meanings. No budget, client, graph or launcher integration.
+- **Verification.** On Python 3.13.5, 12 new tests and 18 existing Astra response tests passed with synthetic inputs. The isolated runner checked seven dependency and test files against the base Git blobs and blocked network, file access and child processes during execution. No live requests or full CI run. [Issue #36](https://github.com/bgscr/TradingAgents/issues/36) remains open.
+- **Handoff.** The coordinating primary should check the [stage B review](https://github.com/bgscr/TradingAgents/pulls?q=is%3Apr+head%3Afeature%2Fpersonal-openai-route-receipts) before integration. Keep strict JSON handling for duplicate fields and invalid numbers when changing the shared decoder. The data checks, unresolved delivery and live Full blockers above still apply.
