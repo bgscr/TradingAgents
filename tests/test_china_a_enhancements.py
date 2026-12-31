@@ -390,10 +390,10 @@ def test_industry_policy_uses_ticker_specific_profile_fields(monkeypatch, tmp_pa
     )
 
     assert "stock_code=600895; industry=Semiconductor" in semiconductor
-    assert "sector=Semiconductor" in semiconductor
+    assert "sector=Semiconductor; pct_change=1.2; net_inflow=1200" in semiconductor
     assert "sector=Home Appliance" not in semiconductor
     assert "stock_code=000333; industry=Home Appliance" in appliance
-    assert "sector=Home Appliance" in appliance
+    assert "sector=Home Appliance; pct_change=-0.4; net_inflow=-300" in appliance
     assert "sector=Semiconductor" not in appliance
 
 
@@ -562,3 +562,123 @@ def test_all_preset_preserves_source_lines_for_each_requested_category(monkeypat
     assert "stock_individual_fund_flow" in out
     assert "stock_individual_notice_report" in out
     assert "stock_individual_info_em" in out
+
+
+@pytest.fixture
+def industry_sources(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tradingagents.dataflows import china_a_enhancements as enh
+    from tradingagents.dataflows.config import set_config
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return super().now()
+            return datetime(2026, 6, 29, 16, 1, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(enh, "datetime", FixedClock)
+    set_config({"data_cache_dir": str(tmp_path)})
+    sources = SimpleNamespace(
+        stock_individual_info_em=Mock(return_value=pd.DataFrame({"行业": ["半导体"]})),
+        stock_sector_fund_flow_rank=Mock(),
+        stock_info_global_em=Mock(return_value=pd.DataFrame({"标题": ["半导体政策"]})),
+    )
+    monkeypatch.setattr(enh, "ak", sources)
+    return sources
+
+
+@pytest.mark.unit
+def test_missing_global_news_keeps_routed_news_and_other_sources(monkeypatch, industry_sources):
+    from unittest.mock import Mock
+
+    from tradingagents.analysis_budget import analysis_budget_scope
+    from tradingagents.budget_preflight import apply_mainland_budget_sources, validate_budget_routes
+    from tradingagents.dataflows import interface
+    from tradingagents.dataflows.config import get_config, set_config
+
+    ticker = "600895.SS"
+    config = get_config()
+    config.update(china_a_enhancement_preset="basic", analysis_budget_enabled=True, llm_provider="deepseek", financial_cache_only=True,
+                  market_history_mode="current", checkpoint_enabled=False)
+    config = apply_mainland_budget_sources(config, ticker=ticker, include_macro_sources=False)
+    set_config(config)
+    routes = validate_budget_routes(get_config(), symbol=ticker, selected_analysts=("market", "news"))
+    assert dict(routes.chains)["market_snapshot"] == ("tushare",)
+    assert dict(routes.chains)["news.get_news"] == ("akshare",)
+
+    base = Mock(return_value="BASE NEWS")
+    monkeypatch.setitem(interface.VENDOR_METHODS["get_news"], "akshare", base)
+    del industry_sources.stock_info_global_em
+    industry_sources.stock_individual_notice_report = Mock(
+        return_value=pd.DataFrame({"公告标题": ["分红公告"], "公告日期": ["2026-06-29"]})
+    )
+    industry_sources.stock_zh_a_disclosure_report_cninfo = Mock(
+        return_value=pd.DataFrame({"公告标题": ["披露"], "公告时间": ["2026-06-30"]})
+    )
+    industry_sources.stock_sector_fund_flow_rank.return_value = pd.DataFrame(
+        {"名称": ["半导体"], "今日涨跌幅": [-1.25], "今日主力净流入-净额": [-123400],
+         "今日主力净流入-净占比": [9.87]}
+    )
+    args = ("get_news", ticker, "2026-06-01", "2026-06-30")
+    with analysis_budget_scope(config) as budget:
+        assert interface.route_to_vendor(*args) == "BASE NEWS"
+        for source in vars(industry_sources).values():
+            source.assert_not_called()
+        set_config({"china_a_enhancement_preset": "all"})
+        text = interface.route_to_vendor(*args)
+        assert interface.route_to_vendor(*args) == text
+    assert budget.receipt()["admitted_attempts"] == 0
+    assert base.call_count == 3
+    for source in vars(industry_sources).values():
+        source.assert_called_once()
+    industry_sources.stock_sector_fund_flow_rank.assert_called_once_with(indicator="今日")
+    assert text.startswith("BASE NEWS\n\n## China A-share Enhancement Snapshot")
+    assert "Overall status: partial" in text
+    assert text.count("Source unavailable:") == 1
+    assert "Source unavailable: stock_info_global_em" in text
+    assert "分红公告" in text and "披露" in text and "industry=半导体" in text
+    assert "sector=半导体; pct_change=-1.25; net_inflow=-123400" in text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"今日涨跌幅": "1.20%", "今日主力净流入-净额": "3万元"}, "pct_change=1.20%; net_inflow=3万元"),
+    ({"今日涨跌幅": float("nan"), "今日主力净流入-净额": 0}, "pct_change=unknown; net_inflow=0"),
+    ({"今日涨跌幅": 0, "今日主力净流入-净额": pd.NA}, "pct_change=0; net_inflow=unknown"),
+    ({"涨跌幅": "0.5", "主力净流入-净额": "-20"}, "pct_change=0.5; net_inflow=-20"),
+    ({"今日涨跌幅": float("nan"), "今日主力净流入-净额": " "}, None),
+    ({"今日涨跌幅": "unknown", "今日主力净流入-净额": None}, None),
+    ({"今日主力净流入-净占比": 12, "5日涨跌幅": 9}, None),
+])
+def test_sector_metrics_preserve_units_and_missing_values(industry_sources, fields, expected):
+    from tradingagents.dataflows.china_a_enhancements import get_china_a_enhancements
+
+    industry_sources.stock_sector_fund_flow_rank.return_value = pd.DataFrame([
+        {"名称": "", **fields},
+        {"名称": "半导体", **fields},
+    ])
+    text = get_china_a_enhancements("600895.SS", "2026-06-30", "industry_policy")
+    assert "sector=;" not in text
+    if expected is None:
+        assert "Overall status: partial" in text
+        assert "Source unavailable: stock_sector_fund_flow_rank" in text
+        assert "sector=半导体" not in text
+    else:
+        assert "Overall status: ok" in text
+        assert f"sector=半导体; {expected}" in text
+
+
+@pytest.mark.unit
+def test_today_sector_metrics_do_not_backfill_a_historical_report(industry_sources):
+    from tradingagents.dataflows.china_a_enhancements import get_china_a_enhancements
+
+    industry_sources.stock_sector_fund_flow_rank.return_value = pd.DataFrame(
+        {"名称": ["半导体"], "今日涨跌幅": [9.87], "今日主力净流入-净额": [123400]}
+    )
+    text = get_china_a_enhancements("600895.SS", "2026-06-29", "industry_policy")
+    assert "Source unavailable: stock_sector_fund_flow_rank" in text
+    assert "9.87" not in text and "123400" not in text

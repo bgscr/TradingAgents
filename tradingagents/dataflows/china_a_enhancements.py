@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import akshare as ak
 import pandas as pd
@@ -601,6 +602,51 @@ def _collect_announcements(instrument, curr_date: str) -> list[SourceResult]:
     return results
 
 
+def _sector_metric(row: pd.Series, names: tuple[str, ...]) -> str:
+    value = _first_present(row, names)
+    return "" if value.casefold() in {"unknown", "nan", "-", "--"} else value
+
+
+def _sector_flow_result(frame: pd.DataFrame, terms: list[str], curr_date: str) -> SourceResult:
+    source = "stock_sector_fund_flow_rank"
+    if not terms:
+        return SourceResult(source, "ok", curr_date, (
+            "no ticker-specific industry/concept fields available to filter sector fund flow",
+        ))
+
+    # AkShare's 今日 columns have no observation date. Never backdate them.
+    if ("今日涨跌幅" in frame or "今日主力净流入-净额" in frame) and (
+        curr_date != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    ):
+        return SourceResult(source, "unavailable", None, error="today-only sector data")
+
+    records = []
+    matched = False
+    for _, row in frame.head(30).iterrows():
+        sector = _first_present(row, ("sector", "名称", "板块名称", "鍚嶇О", "鏉垮潡鍚嶇О"))
+        if not sector or not _matches_any_term(sector, terms):
+            continue
+        matched = True
+        pct = _sector_metric(row, ("pct_change", "今日涨跌幅", "涨跌幅", "娑ㄨ穼骞�"))
+        net = _sector_metric(
+            row,
+            ("net_inflow", "今日主力净流入-净额", "主力净流入-净额", "净流入",
+             "涓诲姏鍑€娴佸叆-鍑€棰�", "鍑€娴佸叆"),
+        )
+        if not pct and not net:
+            continue
+        records.append(
+            f"sector={sector}; pct_change={pct or 'unknown'}; net_inflow={net or 'unknown'}"
+        )
+        if len(records) >= 3:
+            break
+    if not matched:
+        records.append("no sector fund-flow row matched ticker industry/concepts: " + ", ".join(terms[:5]))
+    if not records:
+        return SourceResult(source, "unavailable", None, error="matched sector missing both metrics")
+    return SourceResult(source, "ok", curr_date, tuple(records))
+
+
 def _collect_industry_policy(instrument, curr_date: str) -> list[SourceResult]:
     results: list[SourceResult] = []
     profile_terms: list[str] = []
@@ -645,37 +691,9 @@ def _collect_industry_policy(instrument, curr_date: str) -> list[SourceResult]:
     if error:
         results.append(error)
     else:
-        records = []
-        if has_profile_terms:
-            for _, row in frame.head(30).iterrows():
-                sector = _first_present(row, ("sector", "名称", "板块名称", "鍚嶇О", "鏉垮潡鍚嶇О"))
-                if not _matches_any_term(sector, profile_terms):
-                    continue
-                records.append(
-                    "sector={sector}; pct_change={pct}; net_inflow={net}".format(
-                        sector=sector,
-                        pct=_first_present(row, ("pct_change", "涨跌幅", "娑ㄨ穼骞�")),
-                        net=_first_present(
-                            row,
-                            ("net_inflow", "主力净流入-净额", "净流入", "涓诲姏鍑€娴佸叆-鍑€棰�", "鍑€娴佸叆"),
-                        ),
-                    )
-                )
-                if len(records) >= 3:
-                    break
-        if not records:
-            if has_profile_terms:
-                records = [
-                    "no sector fund-flow row matched ticker industry/concepts: "
-                    + ", ".join(profile_terms[:5])
-                ]
-            else:
-                records = [
-                    "no ticker-specific industry/concept fields available to filter sector fund flow"
-                ]
-        results.append(SourceResult("stock_sector_fund_flow_rank", "ok", curr_date, tuple(records)))
+        results.append(_sector_flow_result(frame, profile_terms, curr_date))
 
-    frame, error = _call_source("stock_info_global_em", ak.stock_info_global_em)
+    frame, error = _call_source("stock_info_global_em", lambda: ak.stock_info_global_em())
     if error:
         results.append(error)
     else:
