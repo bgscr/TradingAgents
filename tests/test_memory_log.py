@@ -545,13 +545,13 @@ class TestDeferredReflection:
         assert msft["ticker"] == "MSFT" and msft["pending"] is True
 
     def test_update_atomic_write(self, tmp_path):
-        """A pre-existing .tmp file is overwritten; the log is correctly updated."""
+        """The old fixed temporary name may belong to someone else."""
         log = make_log(tmp_path)
         log.store_decision("NVDA", "2026-01-10", DECISION_BUY)
         stale_tmp = tmp_path / "trading_memory.tmp"
-        stale_tmp.write_text("GARBAGE CONTENT — should be overwritten", encoding="utf-8")
+        stale_tmp.write_bytes(b"reserved by another writer")
         log.update_with_outcome("NVDA", "2026-01-10", 0.042, 0.021, 5, "Correct.")
-        assert not stale_tmp.exists()
+        assert stale_tmp.read_bytes() == b"reserved by another writer"
         entries = log.load_entries()
         assert len(entries) == 1
         assert entries[0]["reflection"] == "Correct."
@@ -765,6 +765,30 @@ class TestDeferredReflection:
         TradingAgentsGraph._resolve_pending_entries(mock_graph, "NVDA")
         mock_graph._fetch_returns.assert_not_called()
         assert len(log.get_pending_entries()) == 1
+
+    def test_market_and_reflection_work_run_outside_memory_lock(self, tmp_path):
+        log = make_log(tmp_path)
+        log.store_decision("NVDA", "2026-01-05", DECISION_BUY)
+        second = make_log(tmp_path)
+        second._LOCK_TIMEOUT_SECONDS = 0
+        graph = MagicMock(spec=TradingAgentsGraph)
+        graph.memory_log = log
+
+        def prices(*args, **kwargs):
+            second.store_decision("AAPL", "2026-01-05", DECISION_BUY)
+            return 0.05, 0.02, 5
+
+        def reflect(**kwargs):
+            second.store_decision("MSFT", "2026-01-05", DECISION_BUY)
+            return "Synthetic reflection"
+
+        graph._fetch_returns.side_effect = prices
+        graph.reflector = MagicMock()
+        graph.reflector.reflect_on_final_decision.side_effect = reflect
+        TradingAgentsGraph._resolve_pending_entries(graph, "NVDA")
+        assert [(e["ticker"], e["pending"]) for e in log.load_entries()] == [
+            ("NVDA", False), ("AAPL", True), ("MSFT", True),
+        ]
 
     def test_resolve_marks_entry_completed(self, tmp_path):
         """After resolve, get_pending_entries() is empty and the entry has a REFLECTION."""
