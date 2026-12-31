@@ -4,6 +4,15 @@ from .alpha_vantage_common import _make_api_request, format_datetime_for_api
 from .errors import NoMarketDataError
 
 
+def _request_news(params: dict, subject: str) -> dict[str, str] | str:
+    result = _make_api_request("NEWS_SENTIMENT", params)
+    # The router accepts nonempty text as evidence, even when it encodes an empty feed.
+    payload = json.loads(result) if isinstance(result, str) else result
+    if payload.get("feed") == []:
+        raise NoMarketDataError(subject, detail="empty news feed")
+    return result
+
+
 def get_news(ticker, start_date, end_date) -> dict[str, str] | str:
     """Returns live and historical market news & sentiment data from premier news outlets worldwide.
 
@@ -27,12 +36,7 @@ def get_news(ticker, start_date, end_date) -> dict[str, str] | str:
         "time_to": format_datetime_for_api(end_date),
     }
 
-    result = _make_api_request("NEWS_SENTIMENT", params)
-    # The router accepts nonempty text as evidence, even when it encodes an empty feed.
-    payload = json.loads(result) if isinstance(result, str) else result
-    if payload.get("feed") == []:
-        raise NoMarketDataError(ticker, detail="empty news feed")
-    return result
+    return _request_news(params, ticker)
 
 
 def get_global_news(curr_date, look_back_days: int = 7, limit: int = 50) -> dict[str, str] | str:
@@ -47,6 +51,9 @@ def get_global_news(curr_date, look_back_days: int = 7, limit: int = 50) -> dict
 
     Returns:
         Dictionary containing global news sentiment data or JSON string.
+
+    Raises:
+        NoMarketDataError: The provider returned an empty global news feed.
     """
     from datetime import datetime, timedelta
 
@@ -73,7 +80,7 @@ def get_global_news(curr_date, look_back_days: int = 7, limit: int = 50) -> dict
         "limit": str(limit),
     }
 
-    return _make_api_request("NEWS_SENTIMENT", params)
+    return _request_news(params, "global news")
 
 
 def get_insider_transactions(symbol: str) -> dict[str, str] | str:

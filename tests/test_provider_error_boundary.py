@@ -265,3 +265,42 @@ def test_alpha_empty_feed_falls_back_on_plain_stock_news_path(monkeypatch, wire)
     calls = wire(response(200, '{"feed":[]}'))
     assert get_news_legacy("ABC", DAY, DAY) == "Secondary coverage"
     assert calls == [30]
+
+
+@pytest.mark.parametrize("feed", [[], [{"title": "Synthetic article"}]])
+def test_global_news_falls_back_only_on_empty_feed(monkeypatch, wire, feed):
+    from tradingagents.agents.utils.news_data_tools import get_global_news
+    from tradingagents.dataflows import config, interface
+
+    config.set_config({"tool_vendors": {"get_global_news": "alpha_vantage,yfinance"}})
+    text = json.dumps({"items": str(len(feed)), "feed": feed}, indent=2)
+    calls = wire(response(200, text))
+    fallback = []
+
+    def secondary(*args):
+        fallback.append(args)
+        return "Secondary coverage"
+
+    monkeypatch.setitem(interface.VENDOR_METHODS["get_global_news"], "yfinance", secondary)
+    content = get_global_news.invoke({"curr_date": DAY})
+    assert content == (text if feed else "Secondary coverage")
+    assert fallback == ([] if feed else [(DAY, None, None)])
+    assert calls == [30]
+
+
+def test_global_news_empty_without_configured_fallback(monkeypatch, wire):
+    from tradingagents.agents.utils.news_data_tools import get_global_news
+    from tradingagents.dataflows import config, interface
+
+    config.set_config({"tool_vendors": {"get_global_news": "alpha_vantage"}})
+    monkeypatch.setitem(interface.VENDOR_METHODS["get_global_news"], "yfinance",
+                        lambda *args: pytest.fail("unconfigured fallback"))
+    calls = wire(response(200, '{"items":"0","feed":[]}'))
+    message = get_global_news.invoke({
+        "type": "tool_call", "name": "get_global_news", "id": "global-1",
+        "args": {"curr_date": DAY},
+    })
+    assert message.content.startswith("NO_DATA_AVAILABLE:")
+    assert "empty news feed" in message.content
+    assert message.artifact is None
+    assert calls == [30]
