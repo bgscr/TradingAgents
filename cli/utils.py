@@ -460,14 +460,16 @@ def select_llm_provider() -> tuple[str, str | None]:
     return provider, url
 
 
-def ask_openai_reasoning_effort() -> str:
+def ask_openai_reasoning_effort(*, split_effort: bool = False) -> str | None:
     """Ask for OpenAI reasoning effort level."""
     choices = [
-        questionary.Choice("Medium (Default)", "medium"),
+        questionary.Choice("Medium" if split_effort else "Medium (Default)", "medium"),
         questionary.Choice("High (More thorough)", "high"),
         questionary.Choice("Low (Faster)", "low"),
     ]
-    return questionary.select(
+    if split_effort:
+        choices.insert(0, questionary.Choice("Model defaults (Astra quick Medium, Astra deep High)", "by_slot"))
+    selected = questionary.select(
         "Select Reasoning Effort:",
         choices=choices,
         style=questionary.Style([
@@ -476,6 +478,9 @@ def ask_openai_reasoning_effort() -> str:
             ("pointer", "fg:cyan noinherit"),
         ]),
     ).ask()
+    if selected is None:
+        raise SystemExit(1)
+    return None if selected == "by_slot" else selected
 
 
 def ask_anthropic_effort() -> str | None:

@@ -266,6 +266,7 @@ def test_personal_graph_failure_receipt(
         assert receipt["error"] == "research_budget_or_transport_stopped"
         assert receipt["stop_reason"] == expected_reason
         assert receipt["stop_stage"] == expected_stage
+    assert "failure_diagnostics" not in receipt  # No Personal Full callbacks in this fixture.
     if stop_at in ("propagate", "publication"):
         assert receipt["admitted_attempts"] == receipt["data_attempts"] == 10
         assert receipt["model_attempts"] == 0
@@ -565,12 +566,16 @@ def test_real_personal_graph_to_chinese_report(
         ("manager", "graph_execution", "unknown", "bear", "research_manager"),
         ("between_roles", "graph_execution", "unknown", "bear", None),
         ("publication", "report_publication", "os_error", "research_manager", None),
+        ("budget_manager", "graph_execution", "budget_stopped", "bear", "research_manager"),
+        ("budget_between", "graph_execution", "budget_stopped", "bear", None),
+        ("budget_before", "graph_execution", "budget_stopped", None, None),
     ],
 )
-def test_personal_full_generic_failure_progress(
+def test_personal_full_failure_progress(
     tmp_path, monkeypatch, capsys, failure, stage, category, last_completed, last_failed
 ):
     from langgraph.graph import END, START, StateGraph
+    from tradingagents.analysis_budget import AnalysisBudgetStopped
     from tradingagents.graph import trading_graph
     from tradingagents.terminal_contract import TerminalContract
 
@@ -585,6 +590,8 @@ def test_personal_full_generic_failure_progress(
         observed.append("research_manager")
         if failure == "manager":
             raise RuntimeError(private)
+        if failure == "budget_manager":
+            raise AnalysisBudgetStopped("call_limit_exceeded")
         return value
 
     class FixtureGraph:
@@ -594,7 +601,7 @@ def test_personal_full_generic_failure_progress(
             workflow = StateGraph(str)
             workflow.add_node("Bear Researcher", bear)
             workflow.add_edge(START, "Bear Researcher")
-            if failure == "between_roles":
+            if failure in ("between_roles", "budget_between"):
                 workflow.add_edge("Bear Researcher", END)
             else:
                 workflow.add_node("Research Manager", manager)
@@ -603,7 +610,11 @@ def test_personal_full_generic_failure_progress(
             self.graph = workflow.compile()
 
         def _run_graph(self):
+            if failure == "budget_before":
+                raise AnalysisBudgetStopped("call_limit_exceeded")
             self.graph.invoke(private)
+            if failure == "budget_between":
+                raise AnalysisBudgetStopped("call_limit_exceeded")
             if failure == "between_roles":
                 raise RuntimeError(private)
             empty = {"covered_count": 0, "total_count": 0, "ratio": 0.0}
@@ -630,13 +641,22 @@ def test_personal_full_generic_failure_progress(
          "analysis_budget_enabled": True}, "600895.SS", "2026-11-26", tmp_path,
         (time.time(), time.monotonic()),
     )
-    expected = {"last_entered_stage": stage, "category": category, "last_completed_role_node": last_completed}
+    expected = {"last_entered_stage": stage, "category": category}
+    if last_completed:
+        expected["last_completed_role_node"] = last_completed
     if last_failed:
         expected["last_failed_role_node"] = last_failed
-    calls = ["bear"] if failure == "between_roles" else ["bear", "research_manager"]
+    calls = ["bear"] if failure in ("between_roles", "budget_between") else ["bear", "research_manager"]
+    if failure == "budget_before":
+        calls = []
     assert observed == calls + (["publication"] if failure == "publication" else [])
     assert receipt["failure_diagnostics"] == expected
-    assert receipt["error"] == "research_or_publication_failed" and receipt["status"] == "failed"
+    if category == "budget_stopped":
+        assert receipt["error"] == "research_budget_or_transport_stopped"
+        assert receipt["stop_reason"] == "call_limit_exceeded" and receipt["stop_stage"] == stage
+    else:
+        assert receipt["error"] == "research_or_publication_failed"
+    assert receipt["status"] == "failed"
     assert receipt["rating_status"] == "unavailable" and not receipt["report_written"]
     assert receipt["usage_final"] is True
     assert receipt["admitted_attempts"] == receipt["model_attempts"] == receipt["data_attempts"] == 0

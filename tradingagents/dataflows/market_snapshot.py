@@ -969,6 +969,8 @@ def _load_through_provider_coordinator(
                 "SELECT attempt_event_id FROM provider_request_attempts")}
             workflow_called = False
 
+            from tradingagents.market_history import coordinator as local_io
+
             def execute_history_workflow(workflow: Callable) -> object:
                 nonlocal workflow_called
                 if workflow_called:
@@ -985,30 +987,30 @@ def _load_through_provider_coordinator(
                                 # One validated provider page, inside its leased
                                 # operation callback; neither login nor retries.
                                 record_active_physical_attempt_io()
+                                local_io.history_pre_transport(coordinator)
                             return _typed_mainland_physical_request(physical_request)
-                        return execute_operation(
-                            operation,
-                            query,
-                        )
+                        with local_io.history_request_operation(coordinator, operation):
+                            return execute_operation(operation, query)
 
                     return workflow(execute)
 
                 try:
-                    result = coordinator.execute_physical_workflow(
-                        request_key=stable_acquisition_source_ref(
-                            "provider-history-workflow-v1", request_key
-                        ),
-                        upstream_service_id=upstream_service_id,
-                        owner_id=owner_id,
-                        priority=RequestPriority.INTERACTIVE_MAINLAND,
-                        now=_coordinator_now,
-                        sleep=_coordinator_sleep,
-                        lease_duration=lease_duration,
-                        max_physical_operations=24 if provider_name == "tushare" else 5,
-                        wait_for_initial_pacing=provider_name == "tushare",
-                        workflow=typed_workflow,
-                        cooldown_scope="market-snapshot",
-                    )
+                    with local_io.history_request_workflow(coordinator if provider_name == "tushare" else None):
+                        result = coordinator.execute_physical_workflow(
+                            request_key=stable_acquisition_source_ref(
+                                "provider-history-workflow-v1", request_key
+                            ),
+                            upstream_service_id=upstream_service_id,
+                            owner_id=owner_id,
+                            priority=RequestPriority.INTERACTIVE_MAINLAND,
+                            now=_coordinator_now,
+                            sleep=_coordinator_sleep,
+                            lease_duration=lease_duration,
+                            max_physical_operations=24 if provider_name == "tushare" else 5,
+                            wait_for_initial_pacing=provider_name == "tushare",
+                            workflow=typed_workflow,
+                            cooldown_scope="market-snapshot",
+                        )
                 except PhysicalAttemptBudgetExhausted as exc:
                     if attempt_observer is not None:
                         attempt_observer(tuple(

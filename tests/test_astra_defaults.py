@@ -1,0 +1,297 @@
+"""General OpenAI defaults, checked at the serialized HTTP request boundary."""
+
+import json
+
+import httpx
+import pytest
+
+from tradingagents.analysis_budget import validate_budget_config
+from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.graph.trading_graph import TradingAgentsGraph
+from tradingagents.llm_clients.model_catalog import get_model_options
+from tradingagents.llm_clients.openai_client import OpenAIClient
+
+MODEL = "gpt-6.3-astra"
+
+
+@pytest.fixture
+def native(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL", "OPENAI_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    return dict(
+        DEFAULT_CONFIG, llm_provider="openai", backend_url=None,
+        quick_think_llm=MODEL, deep_think_llm=MODEL, openai_reasoning_effort=None,
+        llm_max_output_tokens=None, llm_max_retries=None, temperature=None,
+        analysis_budget_enabled=False, results_dir=str(tmp_path / "results"),
+        data_cache_dir=str(tmp_path / "cache"), memory_log_path=str(tmp_path / "memory.md"),
+    )
+
+
+@pytest.mark.parametrize("lane,legacy", [("quick", "gpt-5.4-mini"), ("deep", "gpt-5.5")])
+def test_menu_defaults(lane, legacy):
+    options = [model for _, model in get_model_options("openai", lane)]
+    assert options[0] == MODEL
+    assert legacy in options
+
+
+@pytest.mark.parametrize("override,limit", [(None, None), ("low", 4096)])
+def test_native_pair_on_wire(native, monkeypatch, override, limit):
+    sent = []
+
+    def receive(transport, request):
+        assert request.method == "POST"
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "resp_test", "object": "response", "created_at": 1,
+            "model": MODEL, "status": "completed", "service_tier": "default",
+            "output": [{"id": "msg_test", "type": "message", "role": "assistant",
+                        "status": "completed", "content": [
+                            {"type": "output_text", "text": "OK", "annotations": []}
+                        ]}],
+        })
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    native.update(openai_reasoning_effort=override, llm_max_output_tokens=limit)
+    graph = TradingAgentsGraph(config=native, selected_analysts=["market"])
+    for client in (graph.quick_thinking_llm, graph.deep_thinking_llm):
+        assert client.root_client.max_retries == 0
+        assert client.invoke("Reply only OK.").content == "OK"
+
+    assert len(sent) == 2
+    for body, effort in zip(sent, ("medium", "high"), strict=True):
+        assert body["model"] == MODEL
+        assert body["service_tier"] == "default"
+        assert body["reasoning"]["effort"] == (override or effort)
+        assert body["max_output_tokens"] == (limit or 8192)
+        assert body["store"] is False
+        assert "reasoning.encrypted_content" in body["include"]
+        assert body.keys().isdisjoint({"reasoning_effort", "max_tokens", "max_completion_tokens", "temperature"})
+
+
+@pytest.mark.parametrize("change", [
+    {"llm_max_output_tokens": 128001},
+    {"analysis_budget_enabled": True},
+    {"deep_think_llm": "gpt-5.5"},
+    {"backend_url": "https://gateway.invalid/v1"},
+])
+def test_shared_cap_rejects_unsupported_routes(native, change):
+    native.update(llm_max_output_tokens=1024)
+    native.update(change)
+    with pytest.raises(ValueError):
+        validate_budget_config(native)
+
+
+def test_compatible_endpoint_uses_no_native_astra_options(native):
+    llm = OpenAIClient(MODEL, base_url="https://gateway.invalid/v1", provider="openai").get_llm()
+    assert llm.use_responses_api is False
+    assert llm.service_tier is None
+    assert llm.reasoning_effort is None
+
+
+def test_mixed_pair_and_explicit_retry_limit(native):
+    native.update(quick_think_llm="gpt-5.4-mini", llm_max_retries=1)
+    graph = TradingAgentsGraph(config=native, selected_analysts=["market"])
+    assert graph.quick_thinking_llm.model_name == "gpt-5.4-mini"
+    assert graph.quick_thinking_llm.service_tier is None
+    assert graph.deep_thinking_llm.reasoning_effort == "high"
+    assert graph.deep_thinking_llm.root_client.max_retries == 1
+
+
+def _call(name, suffix):
+    return {"type": "function_call", "name": name, "id": f"fc_{suffix}",
+            "call_id": f"call_{suffix}", "arguments": "{}", "status": "completed"}
+
+
+def _response(output, status="completed"):
+    body = {"id": "resp_test", "object": "response", "created_at": 1,
+            "model": MODEL, "status": status, "output": output}
+    if status == "incomplete":
+        body["incomplete_details"] = {"reason": "max_output_tokens"}
+    return httpx.Response(200, json=body)
+
+
+@pytest.mark.parametrize("status", ["incomplete", "failed", None])
+def test_unfinished_response_never_dispatches_a_parseable_call(native, monkeypatch, status):
+    attempts = []
+
+    def receive(transport, request):
+        attempts.append(request.method)
+        return _response([_call("example", "one")], status)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    client = OpenAIClient(MODEL, provider="openai").get_llm()
+    with pytest.raises(RuntimeError, match="openai_response_incomplete"):
+        client.invoke("Synthetic request")
+    assert attempts == ["POST"]
+
+
+@pytest.mark.parametrize("field", ["call", "incomplete_details"])
+def test_completed_envelope_cannot_hide_truncation(native, monkeypatch, field):
+    def receive(transport, request):
+        body = _response([_call("example", "one")]).json()
+        if field == "call":
+            body["output"][0]["status"] = "incomplete"
+        else:
+            body["incomplete_details"] = {"reason": "max_output_tokens"}
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    with pytest.raises(RuntimeError, match="openai_response_incomplete"):
+        OpenAIClient(MODEL, provider="openai").get_llm().invoke("Synthetic request")
+
+
+def test_tool_history_respects_analyst_filter_and_preserves_reasoning(native, monkeypatch):
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    from tradingagents.agents.analysts.submission import process_analyst_response
+
+    sent = []
+
+    def receive(transport, request):
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            return _response([
+                {"type": "reasoning", "id": "rs_test", "summary": [], "encrypted_content": "synthetic"},
+                _call("example", "data"), _call("AnalystEvidenceReport", "report"),
+            ])
+        return _response([{"type": "message", "id": "msg_test", "role": "assistant",
+                           "status": "completed", "content": [
+                               {"type": "output_text", "text": "OK", "annotations": []}
+                           ]}])
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    llm = OpenAIClient(MODEL, provider="openai").get_llm()
+    prompt = HumanMessage("Synthetic request")
+    response = llm.invoke([prompt])
+    kept = process_analyst_response(
+        response, finalizer=None, analyst="market", ticker="SPY",
+        trade_date="2026-01-09", messages=[prompt],
+    ).message
+    assert [call["id"] for call in kept.tool_calls] == ["call_data"]
+    assert llm.invoke([prompt, kept, ToolMessage("synthetic", tool_call_id="call_data")]).content == "OK"
+    assert len(sent) == 2
+    items = sent[1]["input"]
+    assert [item.get("type") for item in items[-3:]] == ["reasoning", "function_call", "function_call_output"]
+    assert items[-3]["encrypted_content"] == "synthetic"
+    assert [item["call_id"] for item in items if "call_id" in item] == ["call_data", "call_data"]
+    assert len(response.tool_calls) == 2
+
+
+def test_effort_prompt_distinguishes_cancel_from_lane_defaults(monkeypatch):
+    from types import SimpleNamespace
+
+    from cli import utils
+
+    def select(*args, choices, **kwargs):
+        return SimpleNamespace(ask=lambda: choices[0].value)
+
+    monkeypatch.setattr(utils.questionary, "select", select)
+    assert utils.ask_openai_reasoning_effort(split_effort=True) is None
+    assert utils.ask_openai_reasoning_effort() == "medium"
+    monkeypatch.setattr(utils.questionary, "select", lambda *a, **kw: SimpleNamespace(ask=lambda: None))
+    with pytest.raises(SystemExit):
+        utils.ask_openai_reasoning_effort(split_effort=True)
+
+
+def test_standalone_config_matches_model(monkeypatch):
+    import builtins
+    import runpy
+    from pathlib import Path
+
+    from tradingagents.llm_clients import astra
+
+    original_import = builtins.__import__
+
+    def isolated(name, *args, **kwargs):
+        if name.split(".")[0] == "tradingagents":
+            raise ImportError("standalone configuration cannot import the package")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setenv("TRADINGAGENTS_OFFLINE_TEST_DISABLE_LOCAL_PROFILE", "1")
+    monkeypatch.setattr(builtins, "__import__", isolated)
+    config = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tradingagents/default_config.py"))
+    assert config["OPENAI_DEFAULT_MODEL"] == astra.MODEL == MODEL
+
+
+def _text_item(status):
+    return {
+        "type": "message", "id": "msg_test", "role": "assistant",
+        "content": [{"type": "output_text", "text": "X", "annotations": []}],
+        **({"status": status} if status is not None else {}),
+    }
+
+
+@pytest.mark.parametrize("status", ["completed", "incomplete", "in_progress", None])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_message_status_before_text_conversion(native, monkeypatch, status, asynchronous):
+    import asyncio
+
+    attempts = []
+
+    def receive(transport, request):
+        attempts.append(request.method)
+        return _response([_text_item(status)])
+
+    async def async_receive(transport, request):
+        return receive(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", async_receive)
+    llm = OpenAIClient(MODEL, provider="openai").get_llm()
+
+    def invoke():
+        if asynchronous:
+            return asyncio.run(llm.ainvoke("Synthetic request"))
+        return llm.invoke("Synthetic request")
+
+    if status == "completed":
+        assert "X" in str(invoke().content)
+    else:
+        with pytest.raises(RuntimeError, match="openai_response_incomplete"):
+            invoke()
+    assert attempts == ["POST"]
+
+
+@pytest.mark.parametrize("has_text", [False, True])
+def test_invalid_report_draft_only_includes_visible_text(native, monkeypatch, has_text):
+    from langchain_core.messages import HumanMessage
+
+    from tradingagents.agents.analysts import submission
+
+    report = _call("AnalystEvidenceReport", "bad_report")
+    report["arguments"] = json.dumps({"unexpected": "synthetic_tool_payload"})
+    output = [
+        {"type": "reasoning", "id": "rs_test", "summary": [], "encrypted_content": "synthetic_marker"},
+    ]
+    if has_text:
+        output.append(_text_item("completed"))
+    output.append(report)
+    attempts = []
+
+    def receive(transport, request):
+        attempts.append(request.method)
+        return _response(output)
+
+    class DraftChecked(Exception):
+        pass
+
+    def check_draft(finalizer, prompt, *args, **kwargs):
+        assert prompt.endswith("\nX" if has_text else "\n[empty draft]")
+        for marker in ("synthetic_marker", "synthetic_tool_payload", "rs_test", "call_bad_report", "fc_bad_report"):
+            assert marker not in prompt
+        raise DraftChecked
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
+    monkeypatch.setattr(submission, "invoke_required_structured", check_draft)
+    question = HumanMessage("Synthetic request")
+    response = OpenAIClient(MODEL, provider="openai").get_llm().invoke([question])
+    original = response.model_copy(deep=True)
+    with pytest.raises(DraftChecked):
+        submission.process_analyst_response(
+            response, finalizer=object(), analyst="market", ticker="SPY",
+            trade_date="2026-01-09", messages=[question],
+        )
+    assert response == original
+    assert attempts == ["POST"]

@@ -64,6 +64,7 @@ from tradingagents.financial_observations import (
     STATEMENT_TITLES,
     FinancialObservation,
 )
+from tradingagents.llm_clients.base_client import normalize_content
 from tradingagents.run_diagnostics import record_output
 
 if TYPE_CHECKING:
@@ -1038,6 +1039,11 @@ def finalize_analyst_submission(
     )
 
 
+def _draft_text(response: AIMessage) -> str:
+    # Keep structured reasoning and call arguments in tool history only.
+    return normalize_content(response.model_copy()).content
+
+
 def process_analyst_response(
     response: AIMessage,
     *,
@@ -1094,7 +1100,7 @@ def process_analyst_response(
                 analyst=analyst,
                 ticker=ticker,
                 trade_date=trade_date,
-                draft=str(response.content),
+                draft=_draft_text(response),
                 messages=messages,
                 auxiliary_context=auxiliary_context,
                 personal_news_policy=personal_news_policy,
@@ -1116,7 +1122,7 @@ def process_analyst_response(
         analyst=analyst,
         ticker=ticker,
         trade_date=trade_date,
-        draft=str(response.content),
+        draft=_draft_text(response),
         messages=messages,
         auxiliary_context=auxiliary_context,
         personal_news_policy=personal_news_policy,

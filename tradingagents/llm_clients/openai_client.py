@@ -29,6 +29,7 @@ from tradingagents.run_telemetry import (
     telemetry_stage_from_callback_metadata,
 )
 
+from . import astra
 from .api_key_env import get_api_key_env
 from .base_client import BaseLLMClient, normalize_content
 from .capabilities import get_capabilities
@@ -706,8 +707,7 @@ _PASSTHROUGH_KWARGS = (
     "api_key", "callbacks", "http_client", "http_async_client",
 )
 
-# OpenAI's ``reasoning_effort`` is only accepted by reasoning models — the GPT-5
-# family and the o-series. Non-reasoning models (gpt-4.1, gpt-4o, ...) 400 with
+# Only pass effort to known reasoning models. Non-reasoning models fail with
 # "Unsupported parameter: 'reasoning.effort' is not supported with this model".
 # Drop the kwarg for those rather than crash the run.
 _OPENAI_REASONING_MODEL = re.compile(r"^(gpt-5|o[1-9])")
@@ -715,7 +715,8 @@ _OPENAI_REASONING_MODEL = re.compile(r"^(gpt-5|o[1-9])")
 
 def _supports_reasoning_effort(model: str) -> bool:
     """Whether the (native OpenAI) model accepts ``reasoning_effort``."""
-    return bool(_OPENAI_REASONING_MODEL.match(model.lower().strip()))
+    name = model.lower().strip()
+    return name == astra.MODEL or bool(_OPENAI_REASONING_MODEL.match(name))
 
 
 @dataclass(frozen=True)
@@ -792,6 +793,92 @@ def _is_native_openai_base_url(base_url: str | None) -> bool:
     return host == "api.openai.com" or host.endswith(".openai.com")
 
 
+def _check_response_items(raw):
+    response = raw.parse()
+    if not response.output or any(
+        item.type == "message" and getattr(item, "status", None) != "completed"
+        for item in response.output
+    ):
+        raise RuntimeError("openai_response_incomplete")
+    return raw
+
+
+def _checked_response(send):
+    def checked(*args, **kwargs):
+        return _check_response_items(send(*args, **kwargs))
+
+    return checked
+
+
+def _checked_async_response(send):
+    async def checked(*args, **kwargs):
+        return _check_response_items(await send(*args, **kwargs))
+
+    return checked
+
+
+class AstraResponses(NormalizedChatOpenAI):
+    """Stateless general Astra calls must never promote a partial response."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # LangChain drops each message's status when converting it to text.
+        # Check the cached SDK parse before that conversion, only on these two
+        # model-owned resources. No hooks on shared HTTP clients or SDK classes.
+        sync = self.root_client.responses.with_raw_response
+        asynchronous = self.root_async_client.responses.with_raw_response
+        sync.create = _checked_response(sync.create)
+        sync.parse = _checked_response(sync.parse)
+        asynchronous.create = _checked_async_response(asynchronous.create)
+        asynchronous.parse = _checked_async_response(asynchronous.parse)
+
+    @staticmethod
+    def _completed(result):
+        if len(result.generations) != 1:
+            raise RuntimeError("openai_response_incomplete")
+        message = result.generations[0].message
+        metadata = message.response_metadata
+        if metadata.get("status") != "completed" or metadata.get("incomplete_details") is not None:
+            raise RuntimeError("openai_response_incomplete")
+        if isinstance(message.content, list) and any(
+            isinstance(item, dict) and item.get("type") == "function_call"
+            and item.get("status", "completed") != "completed"
+            for item in message.content
+        ):
+            raise RuntimeError("openai_response_incomplete")
+        return result
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        result = super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        return self._completed(result)
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        result = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        return self._completed(result)
+
+    def invoke(self, input, config=None, **kwargs):
+        message = ChatOpenAI.invoke(self, input, config, **kwargs)
+        return message if message.tool_calls else normalize_content(message)
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        # The graph can drop a premature report while retaining data calls.
+        # Mirror that decision in the raw Responses blocks without reordering
+        # encrypted reasoning or mutating the prior node's message.
+        messages = list(self._convert_input(input_).to_messages())
+        for index, message in enumerate(messages):
+            if not isinstance(message, AIMessage) or not message.tool_calls or not isinstance(message.content, list):
+                continue
+            kept = {call["id"] for call in message.tool_calls}
+            content = [
+                block for block in message.content
+                if not isinstance(block, dict) or block.get("type") != "function_call"
+                or block.get("call_id") in kept
+            ]
+            if len(content) != len(message.content):
+                messages[index] = message.model_copy(update={"content": content})
+        return super()._get_request_payload(messages, stop=stop, **kwargs)
+
+
 class OpenAIClient(BaseLLMClient):
     """Client for OpenAI, Ollama, OpenRouter, and xAI providers.
 
@@ -854,10 +941,29 @@ class OpenAIClient(BaseLLMClient):
             # The Responses API only exists on native OpenAI; if the user points
             # the openai provider at a custom base_url (proxy/gateway/local), it
             # only speaks Chat Completions, so keep Responses off there (#1024).
-            if spec.use_responses_api and _is_native_openai_base_url(base_url):
+            if self.provider == "openai" and self.model == astra.MODEL:
+                llm_kwargs["use_responses_api"] = astra.native_endpoint(base_url)
+            elif spec.use_responses_api and _is_native_openai_base_url(base_url):
                 llm_kwargs["use_responses_api"] = True
         elif self.base_url:
             llm_kwargs["base_url"] = self.base_url
+
+        if (
+            self.provider == "openai" and self.model == astra.MODEL
+            and astra.native_endpoint(self.base_url)
+        ):
+            chat_cls = AstraResponses
+            # ChatOpenAI maps reasoning_effort and max_tokens to their Responses fields.
+            llm_kwargs.update(
+                use_responses_api=True,
+                output_version="responses/v1",
+                store=False,
+                include=["reasoning.encrypted_content"],
+                service_tier="default",
+                reasoning_effort=astra.QUICK_EFFORT,
+                max_tokens=astra.DEFAULT_OUTPUT_TOKENS,
+                max_retries=0,
+            )
 
         # Forward user-provided kwargs
         for key in _PASSTHROUGH_KWARGS:

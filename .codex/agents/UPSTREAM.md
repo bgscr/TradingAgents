@@ -49,7 +49,11 @@ documentation and the installed CLI 0.159.2's bundled validation strings support
 `max_concurrent_threads_per_session = 2`, counting spawned threads and excluding
 the primary. This static compatibility check does not establish that an existing
 session has loaded the new project settings; no fresh role session was launched.
-The additional one-writer/one-reader split is a project instruction, not a TOML-enforced role quota.
+
+Apply the lower of the session limit and the ceiling in AGENTS.md. Check the
+numeric limit in the [project configuration](../config.toml). Its comment about
+the former role split is historical. The coordinator enforces single-writer
+ownership across windows regardless of the thread limit.
 Verify loaded configuration and effective permissions in each actual working directory;
 neither a sibling worktree nor an external diagnostic directory inherits these files by assumption.
 

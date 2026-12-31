@@ -278,6 +278,7 @@ def _invoke_alpha_enrichment(budget, method, implementation, *args, **kwargs):
         AlphaVantageNotConfiguredError,
         AlphaVantageRateLimitError,
     )
+    from tradingagents.dataflows.vendor_http import VendorHTTPError
 
     try:
         return implementation(*args, **kwargs)
@@ -288,8 +289,11 @@ def _invoke_alpha_enrichment(budget, method, implementation, *args, **kwargs):
         return budget.record_data_gap(method, "authentication_failed")
     except AlphaVantageRateLimitError:
         return budget.record_data_gap(method, "rate_limited")
-    except HTTPError as error:
-        code = error.response.status_code if error.response is not None else None
+    except (VendorHTTPError, HTTPError) as error:
+        if isinstance(error, VendorHTTPError):
+            code = error.status_code
+        else:
+            code = error.response.status_code if error.response is not None else None
         reason = {401: "authentication_failed", 403: "permission_denied", 429: "rate_limited"}.get(code)
         if reason is None:
             raise
