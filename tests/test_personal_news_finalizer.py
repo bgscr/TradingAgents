@@ -3,7 +3,7 @@ import asyncio
 from concurrent.futures import CancelledError
 
 import pytest
-from langgraph.errors import GraphInterrupt, NodeCancelledError, NodeTimeoutError
+from langgraph import errors as graph_errors
 
 from scripts.personal_analysis_news import ReviewedNews
 from tests.test_personal_deepseek_policy import DAY, NO_NEWS_REPORT, _news_tool_messages
@@ -55,27 +55,56 @@ def test_reviewed_fact_preserves_last_required_admission(monkeypatch, tmp_path, 
     )
 
 
-@pytest.mark.parametrize("stop", [
-    AnalysisBudgetStopped, asyncio.CancelledError, CancelledError, GraphInterrupt, NodeCancelledError, NodeTimeoutError,
-])
+_STOP_SIGNALS = [
+    AnalysisBudgetStopped, asyncio.CancelledError, CancelledError,
+    graph_errors.GraphBubbleUp, graph_errors.GraphInterrupt, graph_errors.NodeTimeoutError,
+]
+if hasattr(graph_errors, "NodeCancelledError"):
+    _STOP_SIGNALS.append(graph_errors.NodeCancelledError)
+
+
+@pytest.mark.parametrize("stop", _STOP_SIGNALS)
 @pytest.mark.parametrize("delivery", ["raised", "enveloped", "enveloped-with-valid-result"])
 def test_structured_run_control_propagates_with_counted_attempt(monkeypatch, stop, delivery):
     budget = AnalysisBudget(4, 30)
     monkeypatch.setattr(analysis_budget, "_ACTIVE", budget)
 
+    error = (stop("news", 2, kind="run", run_timeout=2) if stop is graph_errors.NodeTimeoutError
+             else stop("synthetic interruption"))
+    calls = []
+
     class Stopped:
         def invoke(self, prompt):
+            calls.append(prompt)
             with admitted_transport("model"):
-                error = (stop("news", 2, kind="run", run_timeout=2) if stop is NodeTimeoutError
-                         else stop("synthetic interruption"))
                 if delivery == "raised":
                     raise error
                 parsed = AnalystEvidenceReport(report_markdown=OBSERVATION.link) if delivery.endswith("valid-result") else None
                 return {"raw": None, "parsed": parsed, "parsing_error": error}
 
-    with pytest.raises(stop):
+    with pytest.raises(stop) as caught:
         invoke_required_structured(Stopped(), "synthetic", "News Analyst")
+    assert caught.value is error
+    assert calls == ["synthetic"]  # No repair, even with the default two-attempt budget.
     assert budget.receipt()["model_attempts"] == 1
+
+
+@pytest.mark.parametrize("delivery", ["raised", "enveloped"])
+def test_structured_parse_error_allows_one_repair(monkeypatch, delivery):
+    budget = AnalysisBudget(4, 30)
+    monkeypatch.setattr(analysis_budget, "_ACTIVE", budget)
+
+    class Malformed:
+        def invoke(self, prompt):
+            with admitted_transport("model"):
+                error = ValueError("synthetic parse failure")
+                if delivery == "raised":
+                    raise error
+                return {"raw": None, "parsed": None, "parsing_error": error}
+
+    result = invoke_required_structured(Malformed(), "synthetic", "News Analyst")
+    assert result.value is None and result.reason == "validation_error"
+    assert result.attempts == budget.receipt()["model_attempts"] == 2
 
 
 def test_expired_shared_deadline_propagates_before_render(monkeypatch):

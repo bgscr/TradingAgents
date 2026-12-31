@@ -23,13 +23,16 @@ from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from langchain_core.messages import HumanMessage
-from langgraph.errors import GraphBubbleUp, NodeCancelledError, NodeTimeoutError
+from langgraph import errors as graph_errors
 from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
-_RUN_CONTROL_ERRORS = (CancelledError, GraphBubbleUp, NodeCancelledError, NodeTimeoutError)
+_RUN_CONTROL_ERRORS = (CancelledError, graph_errors.GraphBubbleUp, graph_errors.NodeTimeoutError)
+# LangGraph 1.2.0–1.2.2 do not define this control signal.
+if hasattr(graph_errors, "NodeCancelledError"):
+    _RUN_CONTROL_ERRORS += (graph_errors.NodeCancelledError,)
 
 
 def submission_id_prefix(analyst: str) -> str:
