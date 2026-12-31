@@ -46,7 +46,7 @@ def fake_wire(monkeypatch, callback=None):
             value = {'events': []}
         else:
             assert pool.host == 'www.alphavantage.co'
-            value = {'feed': [], 'data': []}
+            value = {'feed': [{'title': 'Synthetic news'}], 'data': []}
         return HTTPResponse(body=io.BytesIO(json.dumps(value).encode()), status=200,
                             preload_content=False, headers={'content-type': 'application/json'})
 
@@ -301,3 +301,32 @@ def test_http_alpha_rejection_has_accurate_gap_and_one_count(monkeypatch, status
         content = invoke_news_node('get_insider_transactions')
     assert f'reason={reason}' in content
     assert budget.receipt()['data_attempts'] == len(sends) == 1
+
+
+@pytest.mark.parametrize('required,chain,stop', [
+    (False, 'alpha_vantage', None),
+    (False, 'alpha_vantage,yfinance', 'uncovered_data_vendor'),
+    (True, 'alpha_vantage,yfinance', 'required_macro_source_unavailable'),
+])
+def test_empty_global_news_respects_budget_policy(monkeypatch, required, chain, stop):
+    from contextlib import nullcontext
+
+    from tradingagents.dataflows.interface import VENDOR_METHODS
+
+    def empty(*args):
+        return HTTPResponse(body=io.BytesIO(b'{"items":"0","feed":[]}'), status=200,
+                            preload_content=False)
+
+    runtime.set_config({'budget_require_macro_sources': required,
+                        'tool_vendors': {'get_global_news': chain}})
+    monkeypatch.setitem(VENDOR_METHODS['get_global_news'], 'yfinance',
+                        lambda *args: pytest.fail('uncovered fallback'))
+    sends = fake_wire(monkeypatch, empty)
+    expected = pytest.raises(AnalysisBudgetStopped, match=stop) if stop else nullcontext()
+    with expected, analysis_budget_scope(config()) as budget:
+        content = invoke_news_node('get_global_news')
+        assert content.startswith('NO_DATA_AVAILABLE:')
+    receipt = budget.receipt()
+    assert receipt['stop_reason'] == stop
+    assert receipt['data_gaps'] == []
+    assert receipt['admitted_attempts'] == receipt['data_attempts'] == len(sends) == 1
