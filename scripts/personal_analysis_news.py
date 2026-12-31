@@ -61,28 +61,33 @@ def _read(root, ticker, session):
     if not local_path(root).is_dir():
         return {"status": "missing"}, ""
     with ReportStore(root) as store:
-        raw = store.read_bytes(f".myagentsearch-reviews/{ticker}/{session}/news.json", maximum=1024)
-        if raw is None:
-            return {"status": "missing"}, ""
-        review = decode_json(raw)
-        if type(review) is not dict or review.get("contract") not in (
-            "personal-analysis-news-review.v1", "personal-analysis-news-review.v2",
-        ):
-            raise ValueError("review")
-        paired = review["contract"] == "personal-analysis-news-review.v2"
-        if set(review) != (REVIEW_FIELDS | {"checked"} if paired else REVIEW_FIELDS) or not PIN.fullmatch(
-            review["packet_sha256"]
-        ):
-            raise ValueError("review")
-        if review["ticker"] != ticker:
-            return {"status": "wrong_security"}, ""
-        if review["session"] != session:
-            return {"status": "outside_window"}, ""
-        pin = review["packet_sha256"]
-        raw = store.read_bytes(f".myagentsearch/captures/{pin}.json", maximum=8192)
-        if raw is None or digest(raw) != pin:
-            raise ValueError("capture")
-        packet = decode_json(raw)
+        return read_reviewed_news(store, ticker, session)
+
+
+def read_reviewed_news(store, ticker, session):
+    """Apply the same review contract to the local reader and a frozen byte selection."""
+    raw = store.read_bytes(f".myagentsearch-reviews/{ticker}/{session}/news.json", maximum=1024)
+    if raw is None:
+        return {"status": "missing"}, ""
+    review = decode_json(raw)
+    if type(review) is not dict or review.get("contract") not in (
+        "personal-analysis-news-review.v1", "personal-analysis-news-review.v2",
+    ):
+        raise ValueError("review")
+    paired = review["contract"] == "personal-analysis-news-review.v2"
+    if set(review) != (REVIEW_FIELDS | {"checked"} if paired else REVIEW_FIELDS) or not PIN.fullmatch(
+        review["packet_sha256"]
+    ):
+        raise ValueError("review")
+    if review["ticker"] != ticker:
+        return {"status": "wrong_security"}, ""
+    if review["session"] != session:
+        return {"status": "outside_window"}, ""
+    pin = review["packet_sha256"]
+    raw = store.read_bytes(f".myagentsearch/captures/{pin}.json", maximum=8192)
+    if raw is None or digest(raw) != pin:
+        raise ValueError("capture")
+    packet = decode_json(raw)
     if type(packet) is not dict or type(packet.get("articles")) is not list:
         raise ValueError("capture")
     if paired:
