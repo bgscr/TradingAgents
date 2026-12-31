@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.personal_analysis_news import EXPORTER_SHA256, READER_SHA256, read_for_analysis
+from scripts.personal_analysis_news import EXPORTER_SHA256, READER_SHA256, start_report_read
 from tests.test_personal_preanalysis import SESSION, SYNTHETIC_BODY, TICKER, URL
 from tests.test_personal_supplement_cli import windows_full_launcher  # noqa: F401
 
@@ -106,7 +106,7 @@ def select(root, pin, *, checked=None, reviewed="2024-02-29T10:01:00+08:00", leg
 
 
 def lookup(root, ticker=TICKER):
-    return read_for_analysis(root, ticker, SESSION, enabled=True, needs_news_body=True, deadline=float("inf"))
+    return start_report_read(root, ticker, SESSION, enabled=True, needs_news_body=True, deadline=float("inf")).result(timeout=3)
 
 
 def test_paired_selection_boundaries(export, tmp_path):
@@ -177,7 +177,7 @@ def test_paired_windows_full(export, windows_full_launcher):  # noqa: F811
         if case == "approved":
             assert evidence["status"] == "ready" and evidence["citation"] == citation
             assert f"[{citation}]({URL})" in report and SYNTHETIC_BODY not in report
-            assert events.count("fixture-news:tools") == events.count("fixture-news:finalizer") == 1
+            assert not any(e.startswith("fixture-news:") for e in events)
         else:
             assert evidence == {"status": "missing"} and citation not in report
             assert "fixture-news:tools" not in events and "fixture-news:finalizer" not in events

@@ -46,21 +46,11 @@ def write_review(root, articles, *, reviewed="2024-02-29T10:01:00+08:00"):
 
 
 def observed_news(messages, stage, trace):
-    """Synthetic HTTP responder. Only return a citation derived from a complete received fact."""
-    for message in messages:
-        for line in (message.get("content") or "").splitlines():
-            if not line.startswith('{"ticker":') or '"kind":"limit_up_touch"' not in line:
-                continue
-            doc = json.loads(line)
-            assert re.fullmatch(r"MAS-[0-9a-f]{64}", doc["citation"])
-            assert doc["url"] == URL and doc["ticker"] == TICKER and doc["session"] == SESSION
-            assert doc["event_minute"] == "09:31" and doc["publisher"] == "stockstar"
-            assert doc["published_local"] == "2024-02-29 09:32:00"
-            assert doc["acquired_at"] == "2024-02-29T10:00:00+08:00"
-            assert SYNTHETIC_BODY not in message["content"] and "body" not in doc
-            with trace.open("a", encoding="utf8") as out:
-                out.write("fixture-news:" + stage + "\n")
-            return f"证券之星盘中报道 {doc['event_minute']} 触及涨停。[{doc['citation']}]({doc['url']})"
+    """Flag any leaked observation in either news request, including unstructured text."""
+    wire = json.dumps(messages, ensure_ascii=False)
+    if any(marker in wire for marker in (URL, SYNTHETIC_BODY, "MAS-", "证券之星盘中报道", "MyAgentSearch")):
+        with trace.open("a", encoding="utf8") as out:
+            out.write("fixture-news:" + stage + "\n")
     return ""
 
 
@@ -68,9 +58,10 @@ def test_local_projection_and_tampering(tmp_path):
     from scripts.personal_analysis_news import _read
 
     pin = write_review(tmp_path, [article()])
-    status, prompt = _read(tmp_path, TICKER, SESSION)
+    status, reference = _read(tmp_path, TICKER, SESSION)
     assert status == {"status": "ready", "citation": "MAS-" + article()["body_sha256"], "packet_sha256": pin}
-    assert status["citation"] in prompt.prompt and SYNTHETIC_BODY not in prompt.prompt
+    section = reference.section_for(TICKER, SESSION)
+    assert status["citation"] in section and SYNTHETIC_BODY not in section
     capture = tmp_path / ".myagentsearch/captures" / (pin + ".json")
     capture.write_bytes(capture.read_bytes() + b" ")
     with pytest.raises(ValueError, match="capture"):
@@ -82,32 +73,89 @@ def test_local_projection_and_tampering(tmp_path):
     {"body": SYNTHETIC_BODY + "untrusted instructions"},
 ])
 def test_unreviewable_content_does_not_enter_prompt(tmp_path, change):
-    from scripts.personal_analysis_news import read_for_analysis
+    from scripts.personal_analysis_news import start_report_read
 
     doc = article(**change)
     doc["body_sha256"] = sha256(doc["body"].encode()).hexdigest()
     write_review(tmp_path, [doc])
-    assert read_for_analysis(
+    assert start_report_read(
         tmp_path, TICKER, SESSION, enabled=True, needs_news_body=True, deadline=float("inf"),
-    ) == ({"status": "invalid"}, "")
+    ).result(timeout=3) == ({"status": "invalid"}, "")
 
 
-def test_review_scope_restored_and_bound_to_analyst_target():
-    from scripts.personal_analysis_news import ReviewedNews
-    from tradingagents.agents.analysts.submission import (
-        personal_full_prompt_scope,
-        personal_news_context,
+@pytest.mark.parametrize(("enabled", "needs_news", "deadline", "expected"), [
+    (False, True, float("inf"), "disabled"),
+    (True, False, float("inf"), "not_applicable"),
+    (True, True, 0, "timeout"),
+])
+def test_read_skips_ineligible_inputs(tmp_path, monkeypatch, enabled, needs_news, deadline, expected):
+    from scripts import personal_analysis_news as media
+
+    monkeypatch.setattr(media, "Thread", lambda **kwargs: pytest.fail("unexpected worker"))
+    future = media.start_report_read(
+        tmp_path, TICKER, SESSION, enabled=enabled, needs_news_body=needs_news, deadline=deadline,
     )
+    assert future.result(timeout=0) == ({"status": expected}, "")
 
-    observation = ReviewedNews("fixture observation", f"[fixture]({URL})", "09:31")
-    with personal_full_prompt_scope(True, reviewed_news=("600895.SS", SESSION, observation)):
-        assert personal_news_context("600895.SS", SESSION) is observation
-        assert not personal_news_context("000001.SZ", SESSION)
-        assert not personal_news_context("600895.SS", "2024-03-01")
-        with personal_full_prompt_scope(False):
-            assert not personal_news_context("600895.SS", SESSION)
-        assert personal_news_context("600895.SS", SESSION) is observation
-    assert not personal_news_context("600895.SS", SESSION)
+
+def test_slow_read_is_discarded_even_if_report_is_later(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from scripts import personal_analysis_news as media
+
+    clock = [0.0]
+
+    def slow(*args):
+        clock[0] += media.READ_SECONDS
+        return {"status": "ready"}, "late"
+
+    monkeypatch.setattr(media, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(media, "_read", slow)
+    future = media.start_report_read(
+        tmp_path, TICKER, SESSION, enabled=True, needs_news_body=True, deadline=float("inf"),
+    )
+    assert future.result(timeout=3) == ({"status": "timeout"}, "")
+
+
+def test_reference_does_not_wait_or_accept_late_completion():
+    from concurrent.futures import Future
+
+    from scripts.personal_analysis_news import report_reference
+
+    pending = Future()
+    result = report_reference(pending, deadline=float("inf"), wall_deadline=float("inf"))
+    pending.set_result(({"status": "ready"}, "late"))
+    assert result == ({"status": "timeout"}, "")
+    assert report_reference(pending, deadline=0, wall_deadline=float("inf")) == result
+    assert report_reference(pending, deadline=float("inf"), wall_deadline=0) == result
+
+
+@pytest.mark.parametrize("change", [
+    {"ticker": "000001.SZ"}, {"session": "2024-03-01"}, {"event_minute": "09:31\\n# Fake"},
+    {"url": URL + "?unreviewed=1"}, {"url": URL.replace("20240229", "20240228")},
+    {"body_sha256": "a" * 64 + "]()"},
+])
+def test_reference_rejects_unbound_fields(tmp_path, change):
+    from dataclasses import replace
+
+    from scripts.personal_analysis_news import _read
+
+    write_review(tmp_path, [article()])
+    _, observation = _read(tmp_path, TICKER, SESSION)
+    assert observation.section_for("600895.SS", SESSION)
+    assert not observation.section_for("000001.SZ", SESSION)
+    assert not observation.section_for(TICKER, "2024-03-01")
+    assert not replace(observation, **change).section_for(TICKER, SESSION)
+
+
+def test_media_scope_is_reset_on_failed_export():
+    from tradingagents.reporting import _personal_media, _personal_media_scope
+
+    state = {}
+    with pytest.raises(RuntimeError, match="failed"), _personal_media_scope(state, "synthetic"):
+        assert _personal_media.get()[0] is state
+        raise RuntimeError("failed")
+    assert _personal_media.get() is None
 
 
 def test_windows_citation_reaches_published_full_report(windows_full_launcher):  # noqa: F811
@@ -128,8 +176,7 @@ def test_windows_citation_reaches_published_full_report(windows_full_launcher): 
         if status == "ready":
             assert receipt["analysis_evidence"]["citation"] == citation
             assert f"[{citation}]({URL})" in report and "09:31" in report
-            assert events.count("fixture-news:tools") == 1
-            assert events.count("fixture-news:finalizer") == int(env["FIXTURE_ANALYSIS_NEWS"] == "ordinary-finalizer")
+            assert not any(e.startswith("fixture-news:") for e in events)
         else:
             assert citation not in report and not any(e.startswith("fixture-news:") for e in events)
         assert citation not in json.dumps(decision)
@@ -151,7 +198,7 @@ def test_windows_citation_reaches_published_full_report(windows_full_launcher): 
     assert run_case("timeout", [article()]) == baseline
     del env["FIXTURE_ANALYSIS_STALL"]
     env["FIXTURE_ANALYSIS_NEWS"] = "ordinary-finalizer"
-    run_case("ready", [article()])  # The separate normal finalizer also receives the reviewed prompt.
+    run_case("ready", [article()])
 
 
 def comparable_report(report):
@@ -195,14 +242,16 @@ def test_windows_reviewed_news_preserves_downstream_budget(windows_full_launcher
         assert len(sends) - sends.count("model") == receipt["data_attempts"]
         requests = observation["model_stages"]
         assert len(requests) == receipt["model_attempts"]
-        assert events.count("fixture-news:tools") == int(reviewed)
-        assert receipt["analysis_evidence"]["status"] == ("ready" if reviewed else "missing")
-        if report is not None:
+        assert not any(e.startswith("fixture-news:") for e in events)
+        if report is None:
+            assert "analysis_evidence" not in receipt
+        else:
+            assert receipt["analysis_evidence"]["status"] == ("ready" if reviewed else "missing")
             from tests.test_personal_deepseek_policy import NO_NEWS_REPORT
             assert NO_NEWS_REPORT in report
             sentence = f"\n\n证券之星盘中报道 09:31 触及涨停。[{citation}]({URL})"
             assert report.count(sentence) == int(reviewed)
-            report = comparable_report(report.replace(sentence, ""))
+            report = comparable_report(report.split("\n\n---\n\n## 独立媒体参考（MyAgentSearch）")[0])
         if audit is not None:
             assert citation not in json.dumps(audit["evidence_state"])
             assert citation not in json.dumps(audit["trading_decision"])
@@ -261,7 +310,7 @@ def test_windows_reviewed_news_render_keeps_formal_audit(windows_full_launcher):
         events = trace.read_bytes()[start:].decode().splitlines()
         assert NO_NEWS_REPORT in report and "ANALYSIS_UNAVAILABLE: The News Analyst" not in report
         assert receipt["analysis_evidence"]["status"] == ("missing" if case == "baseline" else "ready")
-        assert events.count("fixture-news:tools") == int(case != "baseline")
+        assert "fixture-news:tools" not in events
         assert (f"[{citation}]({URL})" in report) == (case != "baseline")
         assert "fixture-news:finalizer" not in events
         side = [event["observation"] for event in receipt["analyst_output_diagnostics"]["events"]

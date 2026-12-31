@@ -1,33 +1,35 @@
 # Personal Full 补充证据
 
-Personal Full 成功发布核心报告并写完最终用量后，可以从同一条 PowerShell 命令附加正文证据。默认关闭。Tushare 主数据、原新闻索引、规则评级和数据验收全部由原流程决定。附录中的字符串只供人阅读，既不会进入模型，也不会触发工具。需求见 [RFC #16](https://github.com/bgscr/TradingAgents/issues/16) 和 [实施跟踪 #21](https://github.com/bgscr/TradingAgents/issues/21)。
+Personal Full 默认在完整报告里单列一项已审核的本地媒体参考。另有默认关闭的事后附录，须在核心报告发布和用量结算后才可附加。两条路径均保留 Tushare 主数据、原新闻索引、规则评级和数据验收。需求见 [RFC #16](https://github.com/bgscr/TradingAgents/issues/16) 和 [实施跟踪 #21](https://github.com/bgscr/TradingAgents/issues/21)。
 
-## 分析前读取已审核的媒体事实
+## 完整报告中的独立媒体参考
 
-Personal Full 默认在进入分析图后、新闻分析员生成正文前，尝试一次本地读取。首期适用于 `600895.SH` 的公司新闻只有索引、缺少正文的场景。输入限于一篇经独立审核的证券之星盘中触及涨停报道。新闻分析员可以在正文中引用其来源和事件分钟；已有的研究员和风险分析员仍按原流程读取新闻报告。输入没有接入公告、行情、财报或评级的证据目录。正式数据覆盖率仍由原规则计算。
+首期只处理 `600895.SH` 发行人新闻缺少正文时的一篇证券之星盘中触及涨停报道。Personal Full 从本机独立审核目录读取，研究图不接收材料。正式决策和独立研究综合结束后，应用在 `complete_report.md` 中以“独立媒体参考（MyAgentSearch）”展示固定短句、事件分钟和原文链接，并将完整报告纳入导出摘要。保留原有新闻缺口。读者可对照原文，多 Agent 推理没有使用这条材料。
 
-使用 `-SkipAnalysisEvidence` 可关闭分析前读取。`-SkipNews`、Basic 和 CheckOnly 都不会读取材料。分析前读取与下文的 `-SupplementEvidence` 及 `-ReplayArchivalMedia` 各自独立。这里使用已取得的本机材料，运行时不启动 MyAgentSearch、不查询网站，不向搜索服务发送研究上下文。获准的公共事实可能经原研究链路传给已配置的分析模型。
+`-SkipAnalysisEvidence` 关闭此读取。`-SkipNews`、Basic 和 CheckOnly 均不读取。此功能与 `-SupplementEvidence`、`-ReplayArchivalMedia` 相互独立。没有额外模型或数据调用，不启动 MyAgentSearch，不访问网站，不把研究上下文发给搜索服务。
 
 v1 本地交换相对于 `reports/personal/`，按以下顺序交接两个文件。
 
 1. 在 `.myagentsearch/captures/<sha256>.json` 放置捕获包。文件名是完整文件字节的 SHA-256。顶层只含 `contract="personal-analysis-news-capture.v1"`、`reader_revision="222239c22e964170abc2f68e9db75a7416a329f4"`、`ticker`、`session` 和 `articles`。这是 TradingAgents 的本地交换格式。单篇文章使用本文末尾的媒体字段。取得时间 `acquired` 必须是带明确偏移的实际时刻，正文短句及其 UTF-8 SHA-256 只在本机复核。
-2. 审核者独立核对原文、来源、证券、显示时间、时区和取得记录，确认这些公开事实可以进入本次模型分析后，在 `.myagentsearch-reviews/<ticker>/<session>/news.json` 发布选择记录。它仅含 `contract="personal-analysis-news-review.v1"`、`ticker`（规范代码）、`session`（交易日）、`reviewed_at`（实际审核完成时刻，须含偏移）和 `packet_sha256`。捕获方只写收件目录；审核目录应由审核者控制。摘要绑定文件字节，真实性及时点仍依赖可信采集和独立审核。
+2. 审核者独立核对原文、来源、证券、显示时间、时区和取得记录，确认这些公开事实可供报告引用后，在 `.myagentsearch-reviews/<ticker>/<session>/news.json` 发布选择记录。它仅含 `contract="personal-analysis-news-review.v1"`、`ticker`（规范代码）、`session`（交易日）、`reviewed_at`（实际审核完成时刻，须含偏移）和 `packet_sha256`。捕获方只写收件目录；审核目录应由审核者控制。摘要绑定文件字节，真实性及时点仍依赖可信采集和独立审核。
 
-事件与报道必须发生在所选交易日。发布、取得、审核依次发生，审核最晚为该日上海时间 15:00，同时不得晚于运行时钟。事后消息、只有取得日期的记录、重复或多篇记录均无法进入分析输入。模型仅得到固定类型的事件、证券、时间、发布者、受限 URL 和 `MAS-<正文短句摘要>` 引用码。正文、标题、审核说明和本机路径不会进入提示词。此引用码仅供解读媒体报道。
+事件与报道必须发生在所选交易日。发布、取得、审核依次发生，审核最晚为该日上海时间 15:00，同时不得晚于运行时钟。事后消息、只有取得日期的记录、重复或多篇记录均不展示。链接使用 `MAS-<正文短句摘要>` 供人核对。任何材料都不进入工具选择、结构化提交、修复提示、分析员消息、证据目录或决策审计。模型即使搭配合法工具引文，也可能转述错误，因此不能靠过滤某个引用前缀保证隔离。
 
-运行回执的 `analysis_evidence.status` 记录 `ready`、`missing`、`disabled` 等处理结果。`ready` 表示本地选择已通过核验，供本次图使用；实际是否到达新闻节点、是否被模型引用须另行核对。主流程最多等待 0.5 秒，并受原会话剩余时间限制。超时结果不会进入图；后台磁盘读取可能稍后结束，不能修改运行结果。失败降级不触发网络请求。
+本地只读任务与研究并行。读取时限为 0.5 秒，受原会话截止约束。发布时只使用已经按时完成的结果，不等待磁盘，不补写已发布报告。正常发布路径的 `analysis_evidence.status` 记录 `ready`、`missing`、`disabled`、`timeout` 等状态。`ready` 只说明审核材料可用。报告写成后才记录 `news/supplement` 的 `reviewed_fact_rendered`。图执行中止或研究综合因预算停止后走恢复发布时跳过展示。
 
-本次发行人新闻工具返回经核验的无正文结果后，报告保留原覆盖缺口。若存在与本次标的、会话匹配的已审核盘中事实，新闻分析员在首轮工具调用前即可读到它。应用随后把该事实的固定短句和原文链接追加到缺口说明后面，回执以 `news/supplement` 的 `reviewed_fact_rendered` 标明这一过程。此步骤消耗零次模型或数据调用，后续分析保有原调用额度，整场截止和取消照常生效。补充短句仅用于报告解读，正式证据、覆盖计算和评级沿用原规则。发行人新闻工具取得内容时仍走原有分析员定稿流程。
+### 后续独立分析设计（本阶段未启用）
+
+如需模型分析补充媒体，另行评审一个只读步骤。先封存正式报告和审计摘要，再把按标的、会话和来源绑定的审核投影送入独立上下文。不得复用正式消息、记忆、工具或提交接口。默认零调用，另获授权且有独立限额和剩余会话时间时才运行，每次物理请求都入账。仅允许输出与原文绑定的观察或差异，放入单独标识的说明，禁止写回正式结论、覆盖、评级或记忆。取消、超时、校验失败或超额时保留已封存结果。
 
 ### Reader 候选与独立审核的 v2 交换
 
 v2 延用同一固定收件目录和审核目录。MyAgentSearch 的 `agent_reach.media_capture.export_news` 使用 WebChannel 的请求构造器，通过调用方注入的传输接收原始 Reader 响应。当前只有断网传输经过验收。导出器在读完时读取时钟，将单篇候选独占写为 `.myagentsearch/captures/<sha256>.json`。包使用 `personal-analysis-news-capture.v2`，其中 `reader_revision` 与 `exporter_sha256` 分别绑定 Reader 模块和导出模块的 LF 规范化源码 SHA-256，`reader_response_sha256` 绑定未改写的完整响应字节。页面正文中的出版者与显示时间作为待核线索。Reader 标头的时间不能代替原文出版时间。
 
-审核者使用独立取得的原文和实际采集回执。审核记录 `personal-analysis-news-review.v2` 保留 v1 的证券、会话、审核完成时间和候选摘要，并增加闭合对象 `checked`。原文提供 `publisher`、`url`、`ticker`、`kind`、`published_local`、`publication_zone` 和 `body_sha256`（与候选同一原始短句的 UTF-8 摘要）。采集回执提供 `acquired_at`（保留含偏移的实际读完时刻）和 `reader_response_sha256`。审核者核实当时确有这份响应、确有该原文及其时间依据，并授权公开事实进入模型后，才从审核者控制的目录发布记录。部署时应在操作系统层禁止采集者写入审核目录；本地合同校验不设置账户权限。消费端要求两个 v2 版本相配，逐项比对；来源不同、同股换文或时点冲突都无法放行。直接从候选复制字段不构成独立审核。v1 保持原验收口径。
+审核者使用独立取得的原文和实际采集回执。审核记录 `personal-analysis-news-review.v2` 保留 v1 的证券、会话、审核完成时间和候选摘要，并增加闭合对象 `checked`。原文提供 `publisher`、`url`、`ticker`、`kind`、`published_local`、`publication_zone` 和 `body_sha256`（与候选同一原始短句的 UTF-8 摘要）。采集回执提供 `acquired_at`（保留含偏移的实际读完时刻）和 `reader_response_sha256`。审核者核实当时确有这份响应、确有该原文及其时间依据，并授权报告引用后，才从审核者控制的目录发布记录。部署时应在操作系统层禁止采集者写入审核目录；本地合同校验不设置账户权限。消费端要求两个 v2 版本相配，逐项比对；来源不同、同股换文或时点冲突都无法放行。直接从候选复制字段不构成独立审核。v1 保持原验收口径。
 
 要在无需填写新选项的情况下默认取数，仍需在 Full 进程之外部署获准的限额传输和发现入口，保留可信的原始响应与实际采集回执，隔离采集与审核账户权限，并让独立审核者在收盘前核对来源和发布记录。当前代码只消费按时存在的审核材料。历史回放包不能生成先前时点的审核记录。
 
-双仓断网用例在 Windows 运行，使用下文的合成夹具环境和短名测试临时目录。给测试进程设置 `MYAGENTSEARCH_OFFLINE_CHECKOUT` 为生产者功能工作树，`MYAGENTSEARCH_OFFLINE_PYTHON` 为其已有解释器；使用 TradingAgents 测试环境运行 `python -B -m pytest -q -p no:cacheprovider --basetemp $testTemp tests/test_personal_media_pair.py`。这些变量仅用于测试。
+双仓断网用例在 Windows 运行，使用下文的合成夹具环境和短名测试临时目录。给测试进程设置 `MYAGENTSEARCH_OFFLINE_CHECKOUT` 为[生产者合并版本](https://github.com/bgscr/MyAgentSearch/commit/acf36ec4ecf0b7bb916838312e5ef800f282f9f1)的源码目录，`MYAGENTSEARCH_OFFLINE_PYTHON` 为其已有解释器；使用 TradingAgents 测试环境运行 `python -B -m pytest -q -p no:cacheprovider --basetemp $testTemp tests/test_personal_media_pair.py tests/test_personal_reviewed_report.py`。这些变量仅用于测试。
 
 ## 事后附录的使用
 
@@ -137,9 +139,9 @@ if (Test-Path -LiteralPath $testTemp) { throw 'Expected a new test directory' }
 
 ### 两只股票的断网验收
 
-600895.SH 的盘中媒体规则继续用于新闻分析员。600919.SH 的公告用例通过同一 PowerShell Full 入口显式选择 `-SupplementEvidence -SupplementTicket … -SupplementOriginalsSha256 …`，使用既有 v2 合成目录和独立审核包。附录在报告封存后发布。文本分别列出目录候选数和经正文、URL 或发布主体及文档 ID 去重的原文组数，并显示代表原文的版本及取得时间。有候选而无相应审核原文时，逐条记录 `reviewed_original_missing`。空目录与目录超时有独立的终态。上述数量只描述本次断网材料的可用性，正式覆盖和评级由 Full 原流程计算。
+600895.SH 的盘中媒体规则用于完整报告的独立参考段落。600919.SH 的公告用例通过同一 PowerShell Full 入口显式选择 `-SupplementEvidence -SupplementTicket … -SupplementOriginalsSha256 …`，使用既有 v2 合成目录和独立审核包。附录在报告封存后发布。文本分别列出目录候选数和经正文、URL 或发布主体及文档 ID 去重的原文组数，并显示代表原文的版本及取得时间。有候选而无相应审核原文时，逐条记录 `reviewed_original_missing`。空目录与目录超时有独立的终态。上述数量只描述本次断网材料的可用性，正式覆盖和评级由 Full 原流程计算。
 
-运行两股断网用例需 Windows 和现有的两个开发环境。生产者工作树固定在 `2f92a4246a4ac44cc09602765650bada41989996`；公告模块的协议指纹仍按原合同校验。设置上文的 `MYAGENTSEARCH_OFFLINE_CHECKOUT` 和 `MYAGENTSEARCH_OFFLINE_PYTHON`，选择短名、空的合成临时目录，以现有 TradingAgents 测试解释器运行：
+运行两股断网用例需 Windows 和现有的两个开发环境。生产者使用 [MyAgentSearch #9 的合并版本](https://github.com/bgscr/MyAgentSearch/commit/acf36ec4ecf0b7bb916838312e5ef800f282f9f1)；公告模块的协议指纹仍按原合同校验。设置上文的 `MYAGENTSEARCH_OFFLINE_CHECKOUT` 和 `MYAGENTSEARCH_OFFLINE_PYTHON`，选择短名、空的合成临时目录，以现有 TradingAgents 测试解释器运行：
 
 ```powershell
 python -B -m pytest -q -p no:cacheprovider --basetemp $testTemp tests/test_personal_bank_announcement_pair.py tests/test_personal_preanalysis.py

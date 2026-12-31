@@ -385,7 +385,7 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
     output.mkdir(parents=True, exist_ok=False)
     stop_stage = "graph_setup"
 
-    def publish():
+    def publish(*, media_read=None):
         terminal = TerminalContract.model_validate(state["terminal_contract"])
         report_state = state
         if personal_full:
@@ -404,7 +404,28 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
                     receipt["research_synthesis_role_diagnostics"] = [
                         issue.model_dump(mode="json") for issue in conclusion.role_diagnostics
                     ]
-        report = graph.save_reports(report_state, ticker, output / "report")
+        section = ""
+        if (media_read is not None and not state.get("portfolio_research_terminal")
+                and state.get("company_of_interest") == ticker and state.get("trade_date") == day):
+            from scripts.personal_analysis_news import report_reference
+
+            evidence, observation = report_reference(
+                media_read, deadline=config["analysis_session_monotonic_deadline"],
+                wall_deadline=config["analysis_session_deadline_epoch"],
+            )
+            receipt["analysis_evidence"] = evidence
+            if observation and "news" in report_state["personal_report_sources"]:
+                section = observation.section_for(ticker, day)
+        with ExitStack() as export:
+            if section:
+                from tradingagents.reporting import _personal_media_scope
+
+                export.enter_context(_personal_media_scope(report_state, section))
+            report = graph.save_reports(report_state, ticker, output / "report")
+        if section and report.is_file():
+            from tradingagents.run_diagnostics import record_output
+
+            record_output("news", "supplement", 0, {}, outcome="reviewed_fact_rendered")
         receipt.update(
             status=terminal.lifecycle_status.value if "error" not in receipt else "failed",
             outcome=terminal.terminal_outcome_kind.value,
@@ -483,11 +504,11 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
             stop_stage = "graph_execution"
             from tradingagents.agents.analysts.submission import personal_full_prompt_scope
 
-            reviewed_news = None
+            media_read = None
             if personal_full:
-                from scripts.personal_analysis_news import read_for_analysis
+                from scripts.personal_analysis_news import start_report_read
 
-                evidence, prompt = read_for_analysis(
+                media_read = start_report_read(
                     output_root, ticker, day, enabled=config.get("personal_analysis_evidence", True),
                     needs_news_body=(
                         "news" in config.get("personal_sources", ())
@@ -498,16 +519,13 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
                         time.monotonic() + (config["analysis_session_deadline_epoch"] - time.time()),
                     ),
                 )
-                receipt["analysis_evidence"] = evidence
-                if prompt:
-                    reviewed_news = (ticker, day, prompt)
             with (
-                personal_full_prompt_scope(personal_full, reviewed_news=reviewed_news),
+                personal_full_prompt_scope(personal_full),
                 personal_bear_response_scope(personal_full) as bear_response,
             ):
                 state, _ = graph.propagate(ticker, day)
             stop_stage = "report_publication"
-            publish()
+            publish(media_read=media_read)
     except AnalysisBudgetStopped as exc:
         reason = exc.reason
         receipt.update(

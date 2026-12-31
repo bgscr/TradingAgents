@@ -1,6 +1,5 @@
-"""Read one independently reviewed, point-in-time media fact for Personal Full news analysis."""
+"""Read one independently reviewed, point-in-time media fact for the Personal Full report."""
 
-import json
 import re
 import time
 from concurrent.futures import Future
@@ -11,10 +10,11 @@ from threading import Thread
 from scripts.personal_announcement_attempt import PRODUCER_COMMIT, announcement_timestamp
 from scripts.personal_evidence import digest, symbol, window
 from scripts.personal_full import local_path
-from scripts.personal_media_replay import project_event
+from scripts.personal_media_replay import ARTICLE_URL, project_event
 from tradingagents.dataflows.bank_identity_snapshot import decode_json
 from tradingagents.report_storage import ReportStore
 
+PILOT = "600895.SH"
 READ_SECONDS = 0.5
 PIN = re.compile("[0-9a-f]{64}")
 # Reviewed LF-normalized source bytes, not credentials or publisher signatures.
@@ -27,13 +27,32 @@ ORIGINAL_FIELDS = ("publisher", "url", "ticker", "kind", "published_local", "pub
 
 @dataclass(frozen=True)
 class ReviewedNews:
-    prompt: str
-    link: str
+    ticker: str
+    session: str
     event_minute: str
+    url: str
+    body_sha256: str
 
     @property
-    def commentary(self) -> str:
-        return f"证券之星盘中报道 {self.event_minute} 触及涨停。{self.link}"
+    def link(self):
+        return f"[MAS-{self.body_sha256}]({self.url})"
+
+    def section_for(self, ticker, session):
+        # Keep the rendering surface closed even for a misbound reference.
+        origin = ARTICLE_URL.fullmatch(self.url)
+        if not (
+            self.ticker == symbol(ticker) == PILOT and self.session == session
+            and origin and origin[1] == session.replace("-", "")
+            and PIN.fullmatch(self.body_sha256)
+            and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", self.event_minute)
+        ):
+            return ""
+        return (
+            "\n\n---\n\n## 独立媒体参考（MyAgentSearch）\n\n"
+            "以下报道经独立审核，仅供读者参考。发行人新闻正文仍缺失。"
+            "本段未参与模型分析、正式证据覆盖计算或评级。\n\n"
+            f"证券之星盘中报道 {self.event_minute} 触及涨停。{self.link}\n"
+        )
 
 
 def _read(root, ticker, session):
@@ -114,51 +133,41 @@ def _read(root, ticker, session):
         if review["checked"] != comparison:
             return {"status": "review_mismatch"}, ""
     citation = "MAS-" + doc["body_sha256"]
-    fact = {
-        "ticker": ticker, "session": session, "kind": doc["kind"], "event_minute": doc["event_minute"],
-        "publisher": doc["publisher"], "url": doc["url"], "published_local": doc["published_local"],
-        "publication_zone": doc["publication_zone"], "acquired_at": acquired["value"],
-        "reviewed_at": review["reviewed_at"], "citation": citation,
-    }
-    prompt = (
-        "Reviewed MyAgentSearch media observation for news report commentary. Describe the intraday "
-        "touch with its source and citation if relevant. Preserve the issuer-news coverage limitation. "
-        "This is media reporting, not issuer disclosure or a closing price. Keep it out of "
-        "material_claims, evidence_notes, the authorized source-ref catalog and rating premises.\n"
-        + json.dumps(fact, ensure_ascii=True, separators=(",", ":"))
-    )
-    observation = ReviewedNews(prompt, f"[{citation}]({doc['url']})", doc["event_minute"])
+    observation = ReviewedNews(ticker, session, doc["event_minute"], doc["url"], doc["body_sha256"])
     return {"status": "ready", "citation": citation, "packet_sha256": pin}, observation
 
 
-def read_for_analysis(root, ticker, session, *, enabled, needs_news_body, deadline):
-    if not enabled:
-        return {"status": "disabled"}, ""
-    if not needs_news_body or ticker not in ("600895.SS", "600895.SH"):
-        return {"status": "not_applicable"}, ""
-    until = min(deadline, time.monotonic() + READ_SECONDS)
-    if until <= time.monotonic():
-        return {"status": "timeout"}, ""
+def start_report_read(root, ticker, session, *, enabled, needs_news_body, deadline):
+    """Read in parallel with analysis. The graph never receives or waits for this future."""
     future = Future()
+    until = min(deadline, time.monotonic() + READ_SECONDS)
 
     def local_read():
         try:
-            future.set_result(_read(root, symbol(ticker), session))
+            result = _read(root, symbol(ticker), session)
         except TimeoutError:
-            future.set_result(({"status": "timeout"}, ""))
+            result = ({"status": "timeout"}, "")
         except Exception:
-            # Untrusted inputs, including error text, stay outside the graph and receipt.
-            future.set_result(({"status": "invalid"}, ""))
+            # Never publish untrusted input or exception text.
+            result = ({"status": "invalid"}, "")
+        future.set_result(result if time.monotonic() < until else ({"status": "timeout"}, ""))
 
-    try:
-        # A stalled fixed-disk read cannot stall the graph. The worker only reads existing files
-        # and never publishes or changes run state, even if it finishes after the timeout.
-        Thread(target=local_read, name="personal-reviewed-news", daemon=True).start()
-        result = future.result(timeout=max(0, until - time.monotonic()))
-        if time.monotonic() < until:
-            return result
-    except TimeoutError:
-        pass
-    except RuntimeError:
-        return {"status": "unavailable"}, ""
-    return {"status": "timeout"}, ""
+    if not enabled:
+        future.set_result(({"status": "disabled"}, ""))
+    elif not needs_news_body or ticker not in (PILOT, PILOT.replace(".SH", ".SS")):
+        future.set_result(({"status": "not_applicable"}, ""))
+    elif until <= time.monotonic():
+        future.set_result(({"status": "timeout"}, ""))
+    else:
+        try:
+            Thread(target=local_read, name="personal-reviewed-news", daemon=True).start()
+        except RuntimeError:
+            future.set_result(({"status": "unavailable"}, ""))
+    return future
+
+
+def report_reference(future, *, deadline, wall_deadline):
+    """Take a nonblocking snapshot once. Late results cannot alter the published report."""
+    if not future.done() or time.monotonic() >= deadline or time.time() >= wall_deadline:
+        return {"status": "timeout"}, ""
+    return future.result()

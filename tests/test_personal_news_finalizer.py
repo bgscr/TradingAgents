@@ -15,13 +15,13 @@ from tradingagents.evidence import AnalystEvidenceReport
 from tradingagents.full_session_ledger import Ledger, bind
 
 OBSERVATION = ReviewedNews(
-    "Synthetic reviewed fact", "[MAS-" + "7" * 64 + "](https://stock.stockstar.com/RB2024022900000001.shtml)", "09:31",
+    "600895.SH", DAY, "09:31", "https://stock.stockstar.com/RB2024022900000001.shtml", "7" * 64,
 )
 
 
-def resolve(observation):
+def resolve():
     return finalize_observed_unavailable_news(
-        _news_tool_messages("unavailable"), "600895.SS", DAY, reviewed_news=observation,
+        _news_tool_messages("unavailable"), "600895.SS", DAY,
     )
 
 
@@ -37,7 +37,9 @@ def test_reviewed_fact_preserves_last_required_admission(monkeypatch, tmp_path, 
             with admitted_transport("data"):
                 pass
             owner.phase = "analysis"
-            result = resolve(observation)
+            result = resolve()
+            if observation:
+                assert observation.link in observation.section_for("600895.SS", DAY)
             assert budget.receipt()["model_attempts"] == 0
             with admitted_transport("model"):
                 pass
@@ -49,7 +51,7 @@ def test_reviewed_fact_preserves_last_required_admission(monkeypatch, tmp_path, 
     baseline = run("ordinary", None)
     reviewed = run("reviewed", OBSERVATION)
     assert baseline.report == NO_NEWS_REPORT
-    assert reviewed.report == reviewed.message.content == baseline.report + "\n\n" + OBSERVATION.commentary
+    assert reviewed.report == reviewed.message.content == baseline.report
     assert (reviewed.submission_source, reviewed.claims, reviewed.notes) == (
         baseline.submission_source, baseline.claims, baseline.notes,
     )
@@ -116,6 +118,6 @@ def test_expired_shared_deadline_propagates_before_render(monkeypatch):
         pass
     clock[0] += 2
     with pytest.raises(AnalysisBudgetStopped, match="deadline_exceeded"):
-        resolve(OBSERVATION)
+        resolve()
     assert budget.receipt()["model_attempts"] == 0 and budget.receipt()["data_attempts"] == 1
     assert budget.receipt()["stop_reason"] == "deadline_exceeded"

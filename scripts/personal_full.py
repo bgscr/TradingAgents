@@ -242,7 +242,7 @@ def main(argv=None):
     supplement_input.add_argument("--supplement-replay-sha256",
                         help="Replay the reviewed local supplement packet with this SHA-256")
     parser.add_argument("--skip-analysis-evidence", action="store_true",
-                        help="Skip pre-analysis reading of locally reviewed MyAgentSearch news")
+                        help="Omit the independent MyAgentSearch media reference from the Full report")
     parser.add_argument("--skip-news", action="store_true")
     parser.add_argument("--skip-margin", action="store_true")
     parser.add_argument("--skip-ratio", action="store_true")
