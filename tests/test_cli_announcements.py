@@ -3,15 +3,18 @@ import os
 import socket
 import subprocess
 import sys
+from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
+from rich.console import Console
 from typer.testing import CliRunner
 
 import cli.main as cli_main
-from cli.announcements import fetch_announcements
-from cli.config import announcements_enabled
+from cli.announcements import display_announcements, fetch_announcements
+from cli.config import CLI_CONFIG, announcements_enabled
 
 
 def _forbid_announcement_network_construction(
@@ -51,7 +54,9 @@ def test_disabled_announcements_return_empty_without_network_construction(
         "disabled CLI announcements attempted network construction",
     )
 
-    assert fetch_announcements() == {
+    result = fetch_announcements()
+    assert _render(result) == ""
+    assert result == {
         "announcements": [],
         "require_attention": False,
     }
@@ -242,7 +247,7 @@ def test_qualified_validation_preflight_evidence_retains_only_safe_disable_state
 
 
 @pytest.mark.unit
-def test_unset_setting_preserves_announcement_request_and_response_handling(
+def test_unset_setting_preserves_request_but_ignores_remote_attention(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request_arguments = None
@@ -270,7 +275,7 @@ def test_unset_setting_preserves_announcement_request_and_response_handling(
     assert request_arguments == ("https://api.tauric.ai/v1/announcements", 1.0)
     assert result == {
         "announcements": ["Current announcement"],
-        "require_attention": True,
+        "require_attention": False,
     }
 
 
@@ -292,6 +297,157 @@ def test_unset_setting_preserves_announcement_fallback(
         ],
         "require_attention": False,
     }
+
+
+@pytest.fixture
+def announcement_request(monkeypatch):
+    monkeypatch.setenv("TRADINGAGENTS_CLI_ANNOUNCEMENTS_ENABLED", "true")
+    request = Mock()
+    monkeypatch.setattr(requests, "get", request)
+    return request
+
+
+def _render(data):
+    stream = StringIO()
+    display_announcements(Console(file=stream, width=180, force_terminal=False), data)
+    return stream.getvalue()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        1,
+        "str",
+        [],
+        {},
+        {"announcements": None},
+        {"announcements": "str"},
+        {"announcements": []},
+        {"announcements": [1, None, {"a": 1}]},
+        {"announcements": ["valid", None]},
+        {"announcements": [""]},
+        {"announcements": ["   "]},
+        {"announcements": ["line\nbreak"]},
+        {"announcements": ["text" + chr(27)]},
+        {"announcements": [chr(0x9B)]},
+        {"announcements": [chr(0x202E)]},
+        {"announcements": [chr(0xD800)]},
+        {"announcements": ["a"] * 6},
+        {"announcements": ["a" * 501]},
+    ],
+)
+def test_invalid_announcement_response_shows_local_notice(announcement_request, payload):
+    announcement_request.return_value.json.return_value = payload
+    result = fetch_announcements()
+    assert result == {
+        "announcements": [CLI_CONFIG["announcements_fallback"]],
+        "require_attention": False,
+    }
+    output = _render(result)
+    assert "For more information" in output
+    assert "[cyan]" not in output
+
+
+@pytest.mark.unit
+def test_announcement_limits_are_inclusive(announcement_request):
+    messages = ["中" * 500] * 5
+    announcement_request.return_value.json.return_value = {"announcements": messages}
+    result = fetch_announcements()
+    assert result["announcements"] == messages
+    assert _render(result).count("中") == 2500
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("attention", [True, "true", 1])
+def test_remote_text_is_literal_even_if_identical_to_fallback(announcement_request, attention):
+    messages = ["[red]news[/red] :wave:", CLI_CONFIG["announcements_fallback"]]
+    announcement_request.return_value.json.return_value = {
+        "announcements": messages,
+        "require_attention": attention,
+        "fallback": True,
+    }
+    with patch("getpass.getpass") as prompt:
+        output = _render(fetch_announcements())
+    prompt.assert_not_called()
+    for message in messages:
+        assert message in output
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", ["status", "json"])
+def test_failed_announcement_response_uses_local_notice(announcement_request, failure):
+    response = announcement_request.return_value
+    if failure == "status":
+        response.raise_for_status.side_effect = requests.HTTPError()
+    else:
+        response.json.side_effect = ValueError()
+    assert "For more information" in _render(fetch_announcements())
+
+
+@pytest.mark.unit
+def test_display_rechecks_messages_before_joining():
+    assert "For more information" in _render({"announcements": ["valid", {}]})
+
+
+@pytest.mark.unit
+def test_announcement_render_failure_retries_once_with_styled_local_notice():
+    console = Mock()
+    console.print.side_effect = RuntimeError("render failure")
+    display_announcements(console, {"announcements": ["plain"]})
+    assert console.print.call_count == 2
+    fallback = console.print.call_args.args[0].renderable
+    assert "For more information" in fallback.plain
+    assert any(span.style == "cyan" for span in fallback.spans)
+
+
+@pytest.mark.unit
+def test_only_explicit_local_attention_pauses():
+    with patch("getpass.getpass", side_effect=EOFError) as prompt:
+        _render({"announcements": ["plain"], "require_attention": "true"})
+        _render({"announcements": ["plain"], "require_attention": True})
+    prompt.assert_called_once()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("args", [[], ["analyze"]])
+@pytest.mark.parametrize(
+    ("messages", "expected"),
+    [(["[red]news[/red]"], "[red]news[/red]"), (["valid", {}], "For more information")],
+)
+def test_interactive_startup_reaches_ticker_without_remote_pause(
+    monkeypatch, announcement_request, args, messages, expected
+):
+    class QuestionnaireReached(RuntimeError):
+        pass
+
+    monkeypatch.setitem(cli_main.DEFAULT_CONFIG, "analysis_budget_enabled", False)
+    monkeypatch.setattr(cli_main, "get_ticker", Mock(side_effect=QuestionnaireReached))
+    announcement_request.return_value.json.return_value = {
+        "announcements": messages,
+        "require_attention": True,
+    }
+    with patch("getpass.getpass") as prompt:
+        result = CliRunner().invoke(cli_main.app, args)
+
+    assert isinstance(result.exception, QuestionnaireReached)
+    announcement_request.assert_called_once()
+    prompt.assert_not_called()
+    assert expected in result.output
+
+
+@pytest.mark.unit
+def test_budget_skips_announcement_request_and_panel(monkeypatch, announcement_request):
+    class QuestionnaireReached(RuntimeError):
+        pass
+
+    monkeypatch.setitem(cli_main.DEFAULT_CONFIG, "analysis_budget_enabled", True)
+    monkeypatch.setattr(cli_main, "get_ticker", Mock(side_effect=QuestionnaireReached))
+    result = CliRunner().invoke(cli_main.app, ["analyze"])
+    assert isinstance(result.exception, QuestionnaireReached)
+    announcement_request.assert_not_called()
+    assert "Announcements" not in result.output
 
 
 @pytest.mark.unit
