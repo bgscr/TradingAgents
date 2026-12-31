@@ -1,6 +1,7 @@
 [agents]
 # Limit spawned threads, excluding the primary; supported by Codex CLI 0.159.2.
-# AGENTS.md additionally limits these to one writer and one read-only agent.
-max_concurrent_threads_per_session = 2
+# AGENTS.md allows at most one writer per shared worktree across all windows,
+# including the primary. The former one-reader limit is retired.
+max_concurrent_threads_per_session = 16
 max_depth = 1
 interrupt_message = true
