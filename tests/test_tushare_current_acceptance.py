@@ -117,6 +117,130 @@ def send(guard, *, endpoint="daily", params=None, symbol="600895.SH", **changes)
         physical_request=lambda: guard.post(BASE + "/" + endpoint, json=payload))
 
 
+def test_request_spacing_includes_preparation_and_response(monkeypatch):
+    from tradingagents import tushare_https as tls
+
+    guard, records, sent, ticks = fixture_guard()
+    guard.transport = tls.HTTPSPost()
+    prepared = iter((0.040, 0.0, 0.025))
+    completed = []
+    waits = []
+
+    def wait(delay):
+        waits.append(delay)
+        ticks[0] += delay / 2 if len(waits) == 1 else delay
+
+    def context(**kwargs):
+        ticks[0] += next(prepared)
+        return SimpleNamespace(check_hostname=True, verify_mode=tls.ssl.CERT_REQUIRED)
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            sent.append(ticks[0])
+
+        def getresponse(self):
+            ticks[0] += 0.010
+            return SimpleNamespace(status=200, read=lambda size: b'{"code":0,"data":{"fields":[],"items":[]}}')
+
+        def close(self):
+            completed.append(ticks[0])
+
+    guard.sleep = wait
+    monkeypatch.setattr(tls, "ssl", SimpleNamespace(
+        create_default_context=context, Purpose=tls.ssl.Purpose, TLSVersion=tls.ssl.TLSVersion,
+        CERT_REQUIRED=tls.ssl.CERT_REQUIRED, SSLCertVerificationError=tls.ssl.SSLCertVerificationError))
+    monkeypatch.setattr(tls, "http", SimpleNamespace(client=SimpleNamespace(HTTPSConnection=Connection)))
+    for symbol in ("600895.SH", "000001.SZ", "600895.SH"):
+        send(guard, symbol=symbol)
+    assert guard.attempts == len(records) == len(sent) == 3
+    assert waits == pytest.approx([1.5, 0.75, 1.5])
+    assert sent[1] >= completed[0] + 1.5
+    assert sent[2] >= completed[1] + 1.5
+
+
+def test_two_issued_tickets_recheck_spacing_under_send_lock():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    guard, records, sent, ticks = fixture_guard()
+    barrier = Barrier(2)
+
+    def query():
+        barrier.wait(timeout=5)
+        guard.post(BASE + "/daily", json={
+            "api_name": "daily", "fields": FIELDS["daily"], "token": "synthetic",
+            "params": {"ts_code": "600895.SH", "start_date": "20211008", "end_date": "20261008",
+                       "offset": 0, "limit": 5000, "ts_type_name": BASE}})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(guard.ticketed("daily", query)) for _ in range(2)]
+        for result in results:
+            result.result(timeout=10)
+    assert guard.attempts == len(records) == 2
+    assert [when for _, when in sent] == [0.0, 1.5]
+    assert ticks == [1.5]
+
+
+@pytest.mark.parametrize("deadline", [0.25, 1.5])
+def test_pacing_stops_at_budget_deadline_before_workflow_record(monkeypatch, deadline):
+    from tradingagents import analysis_budget
+
+    guard, records, sent, ticks = fixture_guard()
+    budget = analysis_budget.AnalysisBudget(5, deadline, clock=guard.now)
+    monkeypatch.setattr(analysis_budget, "active_budget", lambda: budget)
+    send(guard)
+    with pytest.raises(AcceptanceStop, match="deadline_exceeded"):
+        guard.ticketed("daily", lambda: pytest.fail("entered callback at deadline"))()
+    assert ticks == [deadline]
+    assert guard.attempts == len(records) == len(sent) == 1
+    with pytest.raises(AcceptanceStop, match="deadline_exceeded"):
+        send(guard)
+
+
+def test_coordinator_interrupt_during_guard_wait(monkeypatch):
+    from threading import Event
+
+    guard, records, sent, _ = fixture_guard()
+    send(guard)
+    signal = Event()
+    guard.sleep = None
+    waits = []
+
+    def interrupt(delay):
+        waits.append(delay)
+        signal.set()
+        return True
+
+    monkeypatch.setattr(signal, "wait", interrupt)
+    with pytest.raises(AcceptanceStop, match="request_cancelled"):
+        guard.ticketed("daily", lambda: pytest.fail("entered cancelled callback"),
+                       owner=SimpleNamespace(_stop_signal=signal))()
+    assert waits == [1.5]
+    assert guard.attempts == len(records) == len(sent) == 1
+
+
+def test_deadline_during_ledger_write_keeps_reservation_without_send(monkeypatch):
+    from tradingagents import full_session_ledger
+
+    guard, records, sent, ticks = fixture_guard()
+    session = SimpleNamespace(remaining=lambda: 1 - ticks[0])
+    monkeypatch.setattr(full_session_ledger, "owner", lambda: session)
+
+    def record(event):
+        records.append(event)
+        ticks[0] = 1
+
+    guard.record = record
+    with pytest.raises(AcceptanceStop, match="deadline_exceeded"):
+        send(guard)
+    assert guard.attempts == len(records) == 1
+    assert not sent
+    assert guard.local.ticket is None and not guard.local.sending
+
+
 def test_limit_shared_across_stocks_and_failure_latches():
     guard, records, sent, _ = fixture_guard()
     for index in range(24):

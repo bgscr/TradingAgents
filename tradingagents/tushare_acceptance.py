@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 LIMIT = 24
+MIN_REQUEST_INTERVAL_SECONDS = 1.5
 BASE = "https://api.waditu.com/dataapi"
 SYMBOLS = ("600895.SS", "000001.SZ")
 REQUEST_SYMBOLS = {"600895.SH", "000001.SZ"}
@@ -131,7 +132,7 @@ class CalendarDiscoveryWindow:
 class RequestGuard:
     """One physical-send owner, shared by both stocks and the reopen phase."""
 
-    def __init__(self, start, end, record, *, now=time.monotonic, sleep=time.sleep, discovery=None):
+    def __init__(self, start, end, record, *, now=time.monotonic, sleep=None, discovery=None):
         self.start = date.fromisoformat(start)
         self.end = date.fromisoformat(end)
         if self.start > self.end:
@@ -144,7 +145,8 @@ class RequestGuard:
         self.attempts = 0
         self.stopped = None
         self.reusing = False
-        self.last_send = None
+        self.last_completed = None
+        self._standalone_stop = threading.Event()
         self.lock = threading.RLock()
         self.local = threading.local()
         self.stage = "bootstrap"
@@ -183,10 +185,10 @@ class RequestGuard:
             endpoint = kwargs.get("operation")
             if endpoint not in FIELDS or kwargs.get("upstream_service_id") != expected_service:
                 self.stop("unexpected_provider_or_endpoint")
-        physical = self.ticketed(endpoint, kwargs["physical_request"])
+        physical = self.ticketed(endpoint, kwargs["physical_request"], owner=owner)
         return self.finish_coordinated(original, owner, {**kwargs, "physical_request": physical})
 
-    def ticketed(self, endpoint, physical):
+    def ticketed(self, endpoint, physical, *, owner=None):
         if endpoint not in FIELDS:
             self.stop("unexpected_provider_or_endpoint")
         invoked = False
@@ -198,7 +200,11 @@ class RequestGuard:
                 if invoked or getattr(self.local, "ticket", None) is not None:
                     self.stop("retry_or_nested_request")
                 invoked = True
-                self.local.ticket = {"endpoint": endpoint, "used": False}
+                signal = getattr(owner, "_stop_signal", self._standalone_stop)
+                # In a workflow the callback records its SQLite attempt on entry.
+                # Wait before that reservation, then recheck under the send lock.
+                self._pace(signal)
+                self.local.ticket = {"endpoint": endpoint, "used": False, "signal": signal}
             try:
                 return physical()
             finally:
@@ -229,7 +235,7 @@ class RequestGuard:
             def execute(endpoint, physical):
                 # The ticket is issued only inside the coordinator's permitted
                 # physical callback, after lease acquisition and pacing.
-                return execute_operation(endpoint, self.ticketed(endpoint, physical))
+                return execute_operation(endpoint, self.ticketed(endpoint, physical, owner=owner))
             return workflow(execute)
 
         return self.finish_coordinated(original, owner, {**kwargs, "workflow": bounded_workflow})
@@ -275,14 +281,46 @@ class RequestGuard:
             self.stop("date_rejected")
         return ticket, endpoint, params
 
+    def _remaining(self, signal):
+        from tradingagents.analysis_budget import AnalysisBudgetStopped, active_budget
+        from tradingagents.full_session_ledger import owner
+
+        budget, session = active_budget(), owner()
+        try:
+            remaining = session.remaining() if session is not None else math.inf
+            if budget is not None:
+                remaining = min(remaining, budget.check())
+        except AnalysisBudgetStopped as exc:
+            self.stop("deadline_exceeded" if exc.reason == "deadline_exceeded" else "request_budget_stopped")
+        if self.stopped or signal.is_set():
+            self.stop("request_cancelled")
+        if remaining <= 0:
+            self.stop("deadline_exceeded")
+        return remaining
+
+    def _pace(self, signal):
+        # One guard only. Shared coordinator pacing and cooldowns still apply.
+        try:
+            while True:
+                self.ready()
+                remaining = self._remaining(signal)
+                if self.last_completed is None:
+                    return
+                delay = self.last_completed + MIN_REQUEST_INTERVAL_SECONDS - self.now()
+                if delay <= 0:
+                    return
+                wait = self.sleep or signal.wait
+                wait(min(delay, remaining))
+        except BaseException:
+            self.stop("request_wait_failed")
+
     def post(self, url, *, json, timeout=30, **kwargs):
         # Product sender and decoder are retained; only the pre-send boundary is
         # replaced. No Requests/global SDK URL or installed file is changed.
         with self.lock:
             self.ready()
             ticket, endpoint, params = self.validate(url, json, timeout, kwargs)
-            if self.last_send is not None:
-                self.sleep(max(0.0, 1.5 - (self.now() - self.last_send)))
+            self._pace(ticket["signal"])
             ticket["used"] = True
             self.attempts += 1
             event = {"kind": "physical_attempt", "ordinal": self.attempts,
@@ -291,11 +329,16 @@ class RequestGuard:
             try:
                 # Durable reservation precedes transport. Failure is never refunded.
                 self.record(event)
-                self.last_send = self.now()
+                timeout = min(timeout, self._remaining(ticket["signal"]))
                 self.local.sending = True
-                return self.transport.post(url, json=json, timeout=timeout)
+                result = self.transport.post(url, json=json, timeout=timeout)
+                self.local.sending = False
+                # The sender prepares TLS after admission. Anchor the next wait
+                # after success so variable preparation cannot compress sends.
+                self.last_completed = self.now()
+                return result
             except BaseException as exc:
-                self.stopped = "transport_or_ledger_failure"
+                self.stopped = self.stopped or "transport_or_ledger_failure"
                 delay = getattr(exc, "retry_after", None)
                 failure_type = getattr(self, "transport_failure_type", ())
                 if isinstance(exc, failure_type) and exc.status_code == 429:
