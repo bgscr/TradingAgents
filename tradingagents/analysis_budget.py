@@ -837,6 +837,11 @@ def checkpoint_storage_directory(config: dict) -> str:
 
 def inspect_budget_config(config: dict) -> tuple[tuple[str, str], ...]:
     """Collect fixed-safe configuration issues without constructing a budget."""
+    return _inspect_budget_config(config, personal_astra=False)
+
+
+def _inspect_budget_config(config: dict, *, personal_astra: bool) -> tuple[tuple[str, str], ...]:
+    """Share common constraints. Only the separate, offline personal policy checks Astra."""
     issues = []
     if type(config.get("analysis_skip_optional_fundamentals", False)) is not bool:
         issues.append(("analysis_skip_optional_fundamentals", "must_be_boolean"))
@@ -849,7 +854,7 @@ def inspect_budget_config(config: dict) -> tuple[tuple[str, str], ...]:
             issues.append(("checkpoint_data_dir", "must_be_absolute_local_path"))
     try:
         limit = coerce_output_token_limit(config.get("llm_max_output_tokens"))
-        if limit is not None and str(config.get("llm_provider", "")).lower() != "deepseek":
+        if not personal_astra and limit is not None and str(config.get("llm_provider", "")).lower() != "deepseek":
             from tradingagents.llm_clients.astra import MAX_OUTPUT_TOKENS, supports_output_limit
 
             if not supports_output_limit(config):
@@ -907,7 +912,7 @@ def inspect_budget_config(config: dict) -> tuple[tuple[str, str], ...]:
             issues.append(("analysis_max_calls", "must_be_positive_integer"))
         if not _valid_timeout(timeout):
             issues.append(("analysis_timeout_seconds", "must_be_positive_finite"))
-        if str(config.get("llm_provider", "")).lower() != "deepseek":
+        if not personal_astra and str(config.get("llm_provider", "")).lower() != "deepseek":
             issues.append(("llm_provider", "requires_deepseek"))
     deadline = config.get("analysis_session_deadline_epoch")
     monotonic_deadline = config.get("analysis_session_monotonic_deadline")
