@@ -398,7 +398,7 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
     output.mkdir(parents=True, exist_ok=False)
     stop_stage = "graph_setup"
 
-    def publish(*, media_read=None):
+    def publish(*, media_read=None, stopped=False):
         terminal = TerminalContract.model_validate(state["terminal_contract"])
         report_state = state
         if personal_full:
@@ -440,7 +440,7 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
 
             record_output("news", "supplement", 0, {}, outcome="reviewed_fact_rendered")
         receipt.update(
-            status=terminal.lifecycle_status.value if "error" not in receipt else "failed",
+            status="failed" if stopped else terminal.lifecycle_status.value,
             outcome=terminal.terminal_outcome_kind.value,
             rating_status=rating_status(terminal),
             decision_coverage=terminal.coverage.model_dump(mode="json"),
@@ -533,11 +533,27 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
                         time.monotonic() + (config["analysis_session_deadline_epoch"] - time.time()),
                     ),
                 )
-            with (
-                personal_full_prompt_scope(personal_full),
-                personal_bear_response_scope(personal_full) as bear_response,
-            ):
-                state, _ = graph.propagate(ticker, day)
+            try:
+                with (
+                    personal_full_prompt_scope(personal_full),
+                    personal_bear_response_scope(personal_full) as bear_response,
+                ):
+                    state, _ = graph.propagate(ticker, day)
+            except AnalysisBudgetStopped:
+                if stop_stage == "research_synthesis" and state is not None:
+                    from tradingagents.personal_research_conclusion import (
+                        PersonalResearchConclusion,
+                    )
+
+                    # propagate has stopped. Export the audited state once, without media,
+                    # while ledger validation still sees this run's exclusive configuration.
+                    try:
+                        synthesis = PersonalResearchConclusion.for_state(state, reason="session_stopped")
+                        publish(stopped=True)
+                    except (Exception, AnalysisBudgetStopped):
+                        # A rejected export must not replace the original stop.
+                        receipt["report_written"] = False
+                raise
             stop_stage = "report_publication"
             publish(media_read=media_read)
     except AnalysisBudgetStopped as exc:
@@ -555,16 +571,6 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
                 "category": "budget_stopped",
                 **role_progress.observation,
             }
-        if stop_stage == "research_synthesis" and state is not None:
-            from tradingagents.personal_research_conclusion import PersonalResearchConclusion
-
-            synthesis = PersonalResearchConclusion.for_state(state, reason="session_stopped")
-            try:
-                with local_payloads():
-                    publish()
-            except Exception:
-                # Keep the original transport/budget stop and the pre-existing audit.
-                receipt["report_written"] = False
     except Exception as exc:
         receipt["error"] = "research_or_publication_failed"
         if personal_full:
