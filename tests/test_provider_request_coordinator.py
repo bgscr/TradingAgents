@@ -1808,7 +1808,14 @@ def test_identical_yahoo_callers_share_the_complete_retry_sequence(tmp_path) -> 
     release_first_attempt = Event()
     calls_lock = Lock()
     transport_calls: list[int] = []
-    follower_ready = Event()
+    follower_observed_duplicate = Event()
+
+    class ObservingFollower(ProviderRequestCoordinator):
+        def acquire(self, **kwargs):
+            decision = super().acquire(**kwargs)
+            if decision.disposition is LeaseDisposition.DUPLICATE_IN_FLIGHT:
+                follower_observed_duplicate.set()
+            return decision
 
     with MarketHistoryStore.open(config) as store:
         ProviderRequestCoordinator(store).register_upstream_service(
@@ -1828,17 +1835,21 @@ def test_identical_yahoo_callers_share_the_complete_retry_sequence(tmp_path) -> 
             )
         return "available-frame"
 
-    def acquire(owner_id: str):
+    def acquire(owner_id: str, coordinator_type):
+        # The fixed clock cannot expire a stranded lease during executor shutdown.
+        deadline = time.monotonic() + 10
+
+        def check_deadline(_seconds: float) -> None:
+            assert time.monotonic() < deadline, "retry sequence did not finish"
+
         with MarketHistoryStore.open(config) as store:
-            if owner_id == "process-b":
-                follower_ready.set()
-            return ProviderRequestCoordinator(store).execute_retry_sequence(
+            return coordinator_type(store).execute_retry_sequence(
                 request_key="history:BTC-USD:single-flight",
                 upstream_service_id="upstream:yahoo",
                 owner_id=owner_id,
                 priority=RequestPriority.INTERACTIVE_MAINLAND,
                 now=lambda: now,
-                sleep=lambda _seconds: None,
+                sleep=check_deadline,
                 lease_duration=timedelta(seconds=30),
                 max_physical_attempts=4,
                 operation="market-snapshot",
@@ -1846,11 +1857,13 @@ def test_identical_yahoo_callers_share_the_complete_retry_sequence(tmp_path) -> 
             )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        leader = executor.submit(acquire, "process-a")
-        assert first_attempt_started.wait(timeout=5)
-        follower = executor.submit(acquire, "process-b")
-        assert follower_ready.wait(timeout=5)
-        release_first_attempt.set()
+        leader = executor.submit(acquire, "process-a", ProviderRequestCoordinator)
+        try:
+            assert first_attempt_started.wait(timeout=5)
+            follower = executor.submit(acquire, "process-b", ObservingFollower)
+            assert follower_observed_duplicate.wait(timeout=5)
+        finally:
+            release_first_attempt.set()
         results = (leader.result(timeout=5), follower.result(timeout=5))
 
     assert transport_calls == [1, 2, 3, 4]
