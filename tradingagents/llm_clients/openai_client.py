@@ -6,7 +6,6 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
 from langchain_core.messages import AIMessage
@@ -778,19 +777,8 @@ def is_openai_compatible(provider: str) -> bool:
 
 
 def _is_native_openai_base_url(base_url: str | None) -> bool:
-    """True when ``base_url`` is unset or points at api.openai.com.
-
-    The Responses API (/v1/responses) only exists on native OpenAI. A custom
-    base_url on the ``openai`` provider (a proxy, gateway, or local server)
-    speaks only Chat Completions, so the Responses API must stay off there even
-    though the provider spec enables it (#1024).
-    """
-    if not base_url:
-        return True
-    if "://" not in base_url:
-        base_url = "https://" + base_url
-    host = urlparse(base_url).hostname or ""
-    return host == "api.openai.com" or host.endswith(".openai.com")
+    """Use the same endpoint policy as graph effort and output-limit selection."""
+    return astra.native_endpoint(base_url)
 
 
 def _check_response_items(raw):
@@ -938,24 +926,20 @@ class OpenAIClient(BaseLLMClient):
                     f"(e.g. add {api_key_env}=your_key to your .env file)."
                 )
 
-            # The Responses API only exists on native OpenAI; if the user points
-            # the openai provider at a custom base_url (proxy/gateway/local), it
-            # only speaks Chat Completions, so keep Responses off there (#1024).
-            if self.provider == "openai" and self.model == astra.MODEL:
-                llm_kwargs["use_responses_api"] = astra.native_endpoint(base_url)
-            elif spec.use_responses_api and _is_native_openai_base_url(base_url):
-                llm_kwargs["use_responses_api"] = True
+            # Pin both outcomes so SDK model heuristics cannot enable Responses
+            # for a compatible gateway (#1024).
+            if spec.use_responses_api:
+                llm_kwargs["use_responses_api"] = _is_native_openai_base_url(base_url)
         elif self.base_url:
             llm_kwargs["base_url"] = self.base_url
 
         if (
             self.provider == "openai" and self.model == astra.MODEL
-            and astra.native_endpoint(self.base_url)
+            and llm_kwargs.get("use_responses_api")
         ):
             chat_cls = AstraResponses
             # ChatOpenAI maps reasoning_effort and max_tokens to their Responses fields.
             llm_kwargs.update(
-                use_responses_api=True,
                 output_version="responses/v1",
                 store=False,
                 include=["reasoning.encrypted_content"],

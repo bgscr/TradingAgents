@@ -54,12 +54,12 @@ def offline(monkeypatch):
         yield loop
 
 
-def _mock_transport(monkeypatch, receive, *, asynchronous=False):
+def _mock_transport(monkeypatch, receive, *, asynchronous=False, base="https://api.openai.com/v1"):
     # Both families can be installed. Match the response to the actual transport.
     for family in _HTTP_FAMILIES:
         def handle(transport, request, *, http=family):
             assert request.method == "POST"
-            assert str(request.url) == "https://api.openai.com/v1/responses"
+            assert str(request.url) == f"{base}/responses"
             return http.Response(200, json=receive(request))
 
         async def async_handle(transport, request, *, send=handle):
@@ -116,8 +116,9 @@ def test_menu_defaults(lane, legacy):
     assert legacy in options
 
 
+@pytest.mark.parametrize("base", [None, "https://eu.api.openai.com/v1"])
 @pytest.mark.parametrize("override,limit", [(None, None), ("low", 4096)])
-def test_native_pair_on_wire(native, monkeypatch, override, limit):
+def test_native_pair_on_wire(native, monkeypatch, base, override, limit):
     sent = []
 
     def receive(request):
@@ -131,8 +132,8 @@ def test_native_pair_on_wire(native, monkeypatch, override, limit):
                         ]}],
         }
 
-    _mock_transport(monkeypatch, receive)
-    native.update(openai_reasoning_effort=override, llm_max_output_tokens=limit)
+    _mock_transport(monkeypatch, receive, base=base or "https://api.openai.com/v1")
+    native.update(backend_url=base, openai_reasoning_effort=override, llm_max_output_tokens=limit)
     graph = TradingAgentsGraph(config=native, selected_analysts=["market"])
     for client in (graph.quick_thinking_llm, graph.deep_thinking_llm):
         assert client.root_client.max_retries == 0
@@ -147,6 +148,34 @@ def test_native_pair_on_wire(native, monkeypatch, override, limit):
         assert body["store"] is False
         assert "reasoning.encrypted_content" in body["include"]
         assert body.keys().isdisjoint({"reasoning_effort", "max_tokens", "max_completion_tokens", "temperature"})
+
+
+def test_regional_non_astra_on_wire(native, monkeypatch):
+    base = "https://eu.api.openai.com/v1"
+    model = "gpt-5.5"
+    sent = []
+
+    def receive(request):
+        sent.append(json.loads(request.content))
+        return dict(_response([_text_item("completed")]), model=model)
+
+    _mock_transport(monkeypatch, receive, base=base)
+    client = OpenAIClient(model, base_url=base, provider="openai").get_llm()
+    client.invoke("Synthetic request")
+    assert len(sent) == 1
+    assert sent[0]["model"] == model
+    assert "input" in sent[0]
+    assert "max_output_tokens" not in sent[0]
+
+
+@pytest.mark.parametrize("limit", [0, 1, 128000, 128001])
+def test_regional_output_limits(native, limit):
+    native.update(backend_url="https://eu.api.openai.com/v1", llm_max_output_tokens=limit)
+    if 1 <= limit <= 128000:
+        validate_budget_config(native)
+    else:
+        with pytest.raises(ValueError, match="llm_max_output_tokens"):
+            validate_budget_config(native)
 
 
 @pytest.mark.parametrize("change", [
