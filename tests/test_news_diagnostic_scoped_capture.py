@@ -7,7 +7,6 @@ import requests
 
 from tradingagents import news_diagnostic as diagnostic
 
-
 SCOPE = {
     "ticker": "600895.SH",
     "transport": "direct",
@@ -51,7 +50,7 @@ def bounded_page(monkeypatch):
             payload = {"result": {"cmsArticleWebOld": rows}, **(metadata or {})}
             if mutate is not None:
                 mutate(payload)
-            body = f"{params['cb']}({json.dumps(payload)})".encode("utf-8")
+            body = f"{params['cb']}({json.dumps(payload)})".encode()
             bodies.append(body)
             return SimpleNamespace(status_code=200, content=body, headers={}, close=lambda: None)
 
@@ -199,6 +198,8 @@ def verified_capture(tmp_path, bounded_page):
     "source_bindings", "request_fingerprint", "artifact_sha256", "adapter_frame_sha256", "window",
 ])
 def test_replay_rejects_changed_evidence_or_bindings(tmp_path, verified_capture, field):
+    from scripts.diagnose_public_news import _acceptance
+
     receipt = verified_capture
     if field == "source_bindings":
         receipt[field]["parser"] = "0" * 64
@@ -213,6 +214,7 @@ def test_replay_rejects_changed_evidence_or_bindings(tmp_path, verified_capture,
     assert replay["source_capture_passed"] is True
     assert replay[f"same_{field}"] is False
     assert replay["checks"]["replay"]["reason"] == f"{field}_mismatch"
+    assert not _acceptance(replay, "news-content", receipt)["passed"]
     assert replay["acceptance_passed"] is False
 
 
@@ -397,3 +399,65 @@ def test_counts_observe_actual_production_window(tmp_path, bounded_page, dates, 
         assert result["checks"]["parser"]["reason"] == "no_usable_articles"
         assert result["checks"]["production"]["reason"] == "artifact_unavailable"
         assert "artifact_sha256" not in result
+
+
+def test_cli_news_content_accepts_current_capture_and_exact_replay(tmp_path, verified_capture):
+    from scripts.diagnose_public_news import _acceptance
+
+    receipt = verified_capture
+    expected = {
+        "mode": "news-content", "passed": True,
+        "goals": {"original-text": True, "news-content": True},
+        "content_source_passed": True,
+    }
+    assert _acceptance(receipt, "news-content") == expected
+    replay = diagnostic.replay(tmp_path, **SCOPE)
+    assert _acceptance(replay, "news-content", receipt) == expected
+    assert receipt["qualification_authority"] is replay["qualification_authority"] is False
+    assert receipt["selection"]["coverage"] == "unknown"
+
+
+@pytest.mark.parametrize("stage", [
+    "network", "http", "decode", "retention", "parser", "adapter", "production", "receipt",
+])
+def test_cli_content_requires_every_capture_stage(verified_capture, stage):
+    from scripts.diagnose_public_news import _acceptance
+
+    receipt = verified_capture
+    del receipt["checks"][stage]
+    assert not _acceptance(receipt, "news-content")["passed"]
+    receipt["checks"][stage] = {"status": "failed"}
+    assert not _acceptance(receipt, "news-content")["passed"]
+
+
+@pytest.mark.parametrize("change", [
+    {"contract": "news-production-diagnostic-v3"},
+    {"mode": "unknown"}, {"qualification_authority": True},
+    {"capture_passed": False}, {"body_saved": False}, {"projection_saved": True},
+    {"transport": "other"}, {"ticker": "601328.SH"},
+    {"saved_body_sha256": "0" * 64}, {"response_sha256": None},
+    {"request_fingerprint": ""}, {"artifact_sha256": False},
+    {"adapter_frame_sha256": "z" * 64},
+])
+def test_cli_content_rejects_invalid_capture_evidence(verified_capture, change):
+    from scripts.diagnose_public_news import _acceptance
+
+    assert not _acceptance(verified_capture | change, "news-content")["passed"]
+
+
+def test_cli_missing_adapter_digest_preserves_only_original_goal(verified_capture):
+    from scripts.diagnose_public_news import _acceptance
+
+    del verified_capture["adapter_frame_sha256"]
+    assert _acceptance(verified_capture, "original-text")["passed"]
+    assert not _acceptance(verified_capture, "news-content")["passed"]
+
+
+def test_cli_metadata_only_cannot_supply_news_content(tmp_path, bounded_page):
+    from scripts.diagnose_public_news import _acceptance
+
+    page, _ = bounded_page
+    receipt = diagnostic.capture(tmp_path, get=page("600895"), metadata_only=True, **SCOPE)
+    assert receipt["metadata_passed"] is True
+    assert not receipt["body_saved"]
+    assert not _acceptance(receipt, "news-content")["passed"]

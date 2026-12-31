@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -45,34 +46,34 @@ def _read_replay_input(root, name):
     return data
 
 
-def _content_source_passed(source, kind):
-    if not isinstance(source, dict) or kind not in {"exact_text", "validated_projection"}:
+def _content_source_passed(source):
+    """Require a successful v4 capture with exact bytes and adapter evidence."""
+    from tradingagents.news_diagnostic import source_capture_passed
+
+    if not source_capture_passed(source) or source.get("mode") != "capture":
         return False
-    retention, saved = (
-        ("retention", "body_saved") if kind == "exact_text" else ("projection", "projection_saved")
-    )
-    checks = source.get("checks")
-    return source.get(saved) is True and isinstance(checks, dict) and all(
-        isinstance(checks.get(name), dict) and checks[name].get("status") == "passed"
-        for name in ("network", "http", "decode", "sdk", "production", "receipt", retention)
-    )
+    if source.get("capture_passed") is not True or source.get("projection_saved") is not False:
+        return False
+    if source.get("qualification_authority") is not False:
+        return False
+    for field in ("response_sha256", "request_fingerprint", "artifact_sha256", "adapter_frame_sha256"):
+        digest = source.get(field)
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return False
+    return source.get("saved_body_sha256") == source["response_sha256"]
 
 
 def _acceptance(result, mode, captured=None):
-    if result["mode"] == "capture":
-        original = result["capture_passed"]
-        content = bool(result.get("sdk_frame_sha256")) and (
-            original or result["projection_saved"]
-        )
-        kind = "exact_text" if result["body_saved"] else "validated_projection"
-        source_passed = _content_source_passed(result, kind)
+    if result.get("mode") == "capture":
+        original = result.get("capture_passed") is True
+        source_passed = _content_source_passed(result)
+        content = original and source_passed
+    elif result.get("mode") == "replay":
+        original = result.get("acceptance_passed") is True
+        source_passed = result.get("replay_kind") == "exact_bytes" and _content_source_passed(captured)
+        content = original and source_passed and result.get("same_adapter_frame_sha256") is True
     else:
-        original = result["acceptance_passed"]
-        from tradingagents.news_diagnostic import source_capture_passed
-
-        content = original and result.get("same_adapter_frame_sha256") is True
-        source_passed = result.get("replay_kind") == "exact_bytes" and source_capture_passed(captured)
-    content = content and source_passed
+        original = source_passed = content = False
     goals = {"original-text": original, "news-content": content}
     return {"mode": mode, "passed": goals[mode], "goals": goals, "content_source_passed": source_passed}
 
