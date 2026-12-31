@@ -116,6 +116,7 @@ class _Binding:
     operation: object = field(default_factory=object)
     thread: threading.Thread = field(default_factory=threading.current_thread)
     task: asyncio.Task | None = field(default_factory=_task)
+    ordinal: int | None = None
     permit: AstraPermit | None = None
     closed: bool = False
 
@@ -162,17 +163,19 @@ class PersonalAstraBudget:
         with self._budget._lock:
             self._closed = True
 
+    def _slot(self, client):
+        if client is self._quick:
+            return "quick"
+        if client is self._deep:
+            return "deep"
+        self._budget.stop("uncovered_model_transport")
+
     @contextmanager
     def operation(self, client, contract: Contract):
         """Bind a trusted foreground expectation before any request is serialized."""
         with self._budget._lock:
             self._check()
-            if client is self._quick:
-                slot = "quick"
-            elif client is self._deep:
-                slot = "deep"
-            else:
-                self._budget.stop("uncovered_model_transport")
+            slot = self._slot(client)
             if (
                 type(contract) is not Contract
                 or type(contract.effort) is not str or contract.effort != ASTRA.effort(slot)
@@ -213,7 +216,8 @@ class PersonalAstraBudget:
             # reject after a local increment, so never enter the mixed path.
             self._budget._admit_stage("model")
             self._check()
-            binding.permit = AstraPermit(next(self._ordinals), binding.slot, binding.contract)
+            binding.ordinal = next(self._ordinals)
+            binding.permit = AstraPermit(binding.ordinal, binding.slot, binding.contract)
             return binding.permit
 
     def consume(self, operation, client, contract: Contract, permit: AstraPermit) -> float:
@@ -221,7 +225,12 @@ class PersonalAstraBudget:
         with self._budget._lock:
             remaining = self._check()
             binding = self._binding(operation, client)
-            if permit is None or permit is not binding.permit or contract is not binding.contract:
+            if (
+                type(permit) is not AstraPermit or permit is not binding.permit
+                or type(permit.ordinal) is not int or permit.ordinal != binding.ordinal
+                or type(permit.slot) is not str or permit.slot != binding.slot
+                or permit.contract is not binding.contract or contract is not binding.contract
+            ):
                 self._budget.stop("invalid_astra_permit")
             binding.closed = True
             return remaining
