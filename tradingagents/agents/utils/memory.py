@@ -1,18 +1,30 @@
-"""Append-only markdown decision log for TradingAgents."""
+"""Markdown decision log for TradingAgents."""
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Mapping
+import sqlite3
+import stat
+import tempfile
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
 
 class TradingMemoryLog:
-    """Append-only markdown log of trading decisions and reflections."""
+    """Markdown log shared by cooperating processes on one local filesystem.
 
-    # HTML comment: cannot appear in LLM prose output, safe as a hard delimiter
+    Every writer must use this protocol. Network filesystems and older writers
+    are not supported. The Markdown format still identifies pending decisions
+    by date and ticker, not by a unique generation.
+    """
+
+    _LOCK_TIMEOUT_SECONDS = 10.0
+    # Legacy Markdown framing. Keep the exact bytes of untouched entries.
     _SEPARATOR = "\n\n<!-- ENTRY_END -->\n\n"
+    _BLOCK_END = re.compile(_SEPARATOR.replace("\n", r"\r?\n"))
     _ADVISORY_REFLECTION_HEADER = "ADVISORY COMMENTARY (REFLECTION)"
     _REFLECTION_HEADER_PATTERN = (
         rf"(?:{re.escape(_ADVISORY_REFLECTION_HEADER)}|REFLECTION)"
@@ -32,8 +44,10 @@ class TradingMemoryLog:
         self._log_path = None
         path = cfg.get("memory_log_path")
         if path:
-            self._log_path = Path(path).expanduser()
-            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            target = Path(path).expanduser()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._log_path = target.parent.resolve() / target.name
+            self._lock_path = self._log_path.with_name(f"{target.name}.lock.sqlite3")
         # Optional cap on resolved entries. None disables rotation.
         self._max_entries = cfg.get("memory_log_max_entries")
 
@@ -85,24 +99,30 @@ class TradingMemoryLog:
         """Append one deterministic pending decision without model calls."""
         if not self._log_path:
             return
-        # Idempotency guard: fast raw-text scan instead of full parse
-        if self._log_path.exists():
-            raw = self._log_path.read_text(encoding="utf-8")
-            for line in raw.splitlines():
-                if line.startswith(f"[{trade_date} | {ticker} |") and line.endswith("| pending]"):
-                    return
-        tag = f"[{trade_date} | {ticker} | {rating} | pending]"
-        entry = f"{tag}\n\nDECISION:\n{final_trade_decision}{self._SEPARATOR}"
-        with open(self._log_path, "a", encoding="utf-8") as f:
-            f.write(entry)
+
+        def append(blocks: list[str]) -> str | None:
+            prefix = f"[{trade_date} | {ticker} |"
+            for block in blocks:
+                tag = block.lstrip().partition("\n")[0].rstrip()
+                if tag.startswith(prefix) and tag.endswith("| pending]"):
+                    return None
+            tag = f"[{trade_date} | {ticker} | {rating} | pending]"
+            entry = f"{tag}\n\nDECISION:\n{final_trade_decision}{self._SEPARATOR}"
+            return "".join(blocks) + entry.replace("\n", os.linesep)
+
+        self._mutate(append)
 
     # --- Read path (Phase A) ---
 
     def load_entries(self) -> list[dict]:
         """Parse all entries from log. Returns list of dicts."""
-        if not self._log_path or not self._log_path.exists():
+        if not self._log_path or self._file_info(self._log_path) is None:
             return []
-        text = self._log_path.read_text(encoding="utf-8")
+        # On Windows an open reader can prevent replacement. Avoid creating
+        # lock files on read-only paths that have never used this protocol.
+        lock = self._locked() if os.name == "nt" and self._lock_path.exists() else nullcontext()
+        with lock:
+            text = self._log_path.read_text(encoding="utf-8")
         raw_entries = [e.strip() for e in text.split(self._SEPARATOR) if e.strip()]
         entries = []
         for raw in raw_entries:
@@ -153,119 +173,158 @@ class TradingMemoryLog:
         holding_days: int,
         reflection: str,
     ) -> None:
-        """Replace pending tag and append REFLECTION section using atomic write.
-
-        Finds the first pending entry matching (trade_date, ticker), updates
-        its tag with return figures, and appends a REFLECTION section.  Uses
-        a temp-file + os.replace() so a crash mid-write never corrupts the log.
-        """
-        if not self._log_path or not self._log_path.exists():
-            return
-
-        text = self._log_path.read_text(encoding="utf-8")
-        blocks = text.split(self._SEPARATOR)
-
-        pending_prefix = f"[{trade_date} | {ticker} |"
-        raw_pct = f"{raw_return:+.1%}"
-        alpha_pct = f"{alpha_return:+.1%}"
-
-        updated = False
-        new_blocks = []
-        for block in blocks:
-            stripped = block.strip()
-            if not stripped:
-                new_blocks.append(block)
-                continue
-
-            lines = stripped.splitlines()
-            tag_line = lines[0].strip()
-
-            if (
-                not updated
-                and tag_line.startswith(pending_prefix)
-                and tag_line.endswith("| pending]")
-            ):
-                # Parse rating from the existing pending tag
-                fields = [f.strip() for f in tag_line[1:-1].split("|")]
-                rating = fields[2]
-                new_tag = (
-                    f"[{trade_date} | {ticker} | {rating}"
-                    f" | {raw_pct} | {alpha_pct} | {holding_days}d]"
-                )
-                rest = "\n".join(lines[1:])
-                new_blocks.append(
-                    f"{new_tag}\n\n{rest.lstrip()}\n\n"
-                    f"{self._ADVISORY_REFLECTION_HEADER}:\n{reflection}"
-                )
-                updated = True
-            else:
-                new_blocks.append(block)
-
-        if not updated:
-            return
-
-        new_blocks = self._apply_rotation(new_blocks)
-        new_text = self._SEPARATOR.join(new_blocks)
-        tmp_path = self._log_path.with_suffix(".tmp")
-        tmp_path.write_text(new_text, encoding="utf-8")
-        tmp_path.replace(self._log_path)
+        """Resolve the first pending entry matching (trade_date, ticker)."""
+        self.batch_update_with_outcomes(
+            [{
+                "ticker": ticker,
+                "trade_date": trade_date,
+                "raw_return": raw_return,
+                "alpha_return": alpha_return,
+                "holding_days": holding_days,
+                "reflection": reflection,
+            }]
+        )
 
     def batch_update_with_outcomes(self, updates: list[dict]) -> None:
-        """Apply multiple outcome updates in a single read + atomic write.
-
-        Each element of updates must have keys: ticker, trade_date,
-        raw_return, alpha_return, holding_days, reflection.
-        """
-        if not self._log_path or not self._log_path.exists() or not updates:
+        """Apply prepared outcomes to a fresh snapshot in one short transaction."""
+        if not self._log_path or not updates or not self._log_path.exists():
             return
 
-        text = self._log_path.read_text(encoding="utf-8")
-        blocks = text.split(self._SEPARATOR)
+        prepared = {}
+        for update in updates:
+            key = (update["trade_date"], update["ticker"])
+            prepared[key] = (
+                f"{update['raw_return']:+.1%} | {update['alpha_return']:+.1%}"
+                f" | {update['holding_days']}d]",
+                update["reflection"],
+            )
 
-        # Build lookup keyed by (trade_date, ticker) for O(1) dispatch
-        update_map = {(u["trade_date"], u["ticker"]): u for u in updates}
+        def resolve(blocks: list[str]) -> str | None:
+            changed = False
+            for i, block in enumerate(blocks):
+                tag, _, body = block.partition("\n")
+                fields = tag.strip()[1:-1].split(" | ")
+                if len(fields) != 4 or fields[3] != "pending":
+                    continue
+                date, ticker, rating, _ = fields
+                outcome = prepared.pop((date, ticker), None)
+                if outcome is None:
+                    continue
+                result, reflection = outcome
+                newline = "\r\n" if tag.endswith("\r") else "\n"
+                separator = self._SEPARATOR.replace("\n", newline)
+                decision = self._BLOCK_END.sub("", body, count=1)
+                commentary = (
+                    f"\n\n{self._ADVISORY_REFLECTION_HEADER}:\n{reflection}"
+                ).replace("\n", newline)
+                blocks[i] = (
+                    f"[{date} | {ticker} | {rating} | {result}{newline}"
+                    f"{decision}{commentary}{separator}"
+                )
+                changed = True
+            if not changed:
+                return None
+            return "".join(self._apply_rotation(blocks))
 
-        new_blocks = []
-        for block in blocks:
-            stripped = block.strip()
-            if not stripped:
-                new_blocks.append(block)
-                continue
+        self._mutate(resolve)
 
-            lines = stripped.splitlines()
-            tag_line = lines[0].strip()
+    # --- Local publication ---
 
-            matched = False
-            for (trade_date, ticker), upd in list(update_map.items()):
-                pending_prefix = f"[{trade_date} | {ticker} |"
-                if tag_line.startswith(pending_prefix) and tag_line.endswith("| pending]"):
-                    fields = [f.strip() for f in tag_line[1:-1].split("|")]
-                    rating = fields[2]
-                    raw_pct = f"{upd['raw_return']:+.1%}"
-                    alpha_pct = f"{upd['alpha_return']:+.1%}"
-                    new_tag = (
-                        f"[{trade_date} | {ticker} | {rating}"
-                        f" | {raw_pct} | {alpha_pct} | {upd['holding_days']}d]"
-                    )
-                    rest = "\n".join(lines[1:])
-                    new_blocks.append(
-                        f"{new_tag}\n\n{rest.lstrip()}\n\n"
-                        f"{self._ADVISORY_REFLECTION_HEADER}:\n{upd['reflection']}"
-                    )
-                    del update_map[(trade_date, ticker)]
-                    matched = True
-                    break
+    @staticmethod
+    def _file_info(path: Path) -> os.stat_result | None:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise OSError("memory path must be an ordinary file")
+        return info
 
-            if not matched:
-                new_blocks.append(block)
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        # A separate, stable SQLite file survives replacement of the log.
+        # Each operation owns its connection. Closing releases BEGIN IMMEDIATE
+        # even on failure. The database never stores application data.
+        info = self._file_info(self._lock_path)
+        if info is not None and info.st_size:
+            raise OSError("unexpected memory lock file contents")
+        # SQLite can remove an existing journal or WAL during recovery,
+        # even when the database is empty. This mutex never owns such files.
+        for suffix in ("-journal", "-wal", "-shm"):
+            auxiliary = self._lock_path.with_name(self._lock_path.name + suffix)
+            if self._file_info(auxiliary) is not None:
+                raise OSError("unexpected memory lock auxiliary file")
+        database = sqlite3.connect(
+            self._lock_path, isolation_level=None, timeout=self._LOCK_TIMEOUT_SECONDS
+        )
+        with closing(database) as connection:
+            # Keep SQLite's rollback journal in memory so an active writer
+            # or a crashed process cannot leave a file matching the guard above.
+            mode = connection.execute("PRAGMA journal_mode=MEMORY").fetchone()
+            if mode != ("memory",):
+                raise OSError("memory lock journal mode unavailable")
+            connection.execute("BEGIN IMMEDIATE")
+            yield
 
-        new_blocks = self._apply_rotation(new_blocks)
-        new_text = self._SEPARATOR.join(new_blocks)
-        tmp_path = self._log_path.with_suffix(".tmp")
-        tmp_path.write_text(new_text, encoding="utf-8")
-        tmp_path.replace(self._log_path)
+    def _mutate(self, edit: Callable[[list[str]], str | None]) -> None:
+        with self._locked():
+            path = self._log_path
+            original = self._file_info(path)
+            text = path.read_bytes().decode("utf-8") if original is not None else ""
+            blocks = []
+            start = 0
+            for match in self._BLOCK_END.finditer(text):
+                block = text[start:match.end()]
+                if self._parse_entry(block.partition("\n")[0]) is None:
+                    raise ValueError("unrecognized memory entry")
+                blocks.append(block)
+                start = match.end()
+            if start != len(text):
+                raise ValueError("incomplete or unrecognized memory log")
+            updated = edit(blocks)
+            if updated is not None:
+                self._publish(path, original, updated.encode("utf-8"))
 
-    # --- Helpers ---
+    @classmethod
+    def _publish(cls, path: Path, original: os.stat_result | None, data: bytes) -> None:
+        owned = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent, prefix=".memory-", suffix=".tmp", delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                owned = os.fstat(stream.fileno())
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if not os.path.samestat(temporary.lstat(), owned):
+                raise OSError("memory staging file changed during update")
+            if original is None:
+                # First publication must fail if another file appeared.
+                if os.name == "nt":
+                    os.rename(temporary, path)
+                else:
+                    os.link(temporary, path)
+            else:
+                current = cls._file_info(path)
+                if (
+                    current is None
+                    or not os.path.samestat(current, original)
+                    or current.st_size != original.st_size
+                    or current.st_mtime_ns != original.st_mtime_ns
+                ):
+                    raise OSError("memory log changed during update")
+                os.replace(temporary, path)
+        finally:
+            if owned is not None:
+                try:
+                    current = temporary.lstat()
+                except FileNotFoundError:
+                    current = None
+                if current is not None and os.path.samestat(current, owned):
+                    temporary.unlink()
 
     def _apply_rotation(self, blocks: list[str]) -> list[str]:
         """Drop oldest resolved blocks when their count exceeds max_entries.
