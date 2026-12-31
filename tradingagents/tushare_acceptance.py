@@ -321,7 +321,14 @@ class RequestGuard:
     def bind(self, tls, coordinator):
         self.transport = tls.HTTPSPost()
         self.transport_failure_type = tls.TushareHTTPSFailure
-        tls.HTTPSPost = lambda: self
+
+        def guarded_post(calendar_gate=None):
+            # CURRENT owns the send boundary. Never silently discard another gate.
+            if calendar_gate is not None:
+                raise TypeError("calendar_gate is unsupported during CURRENT acceptance")
+            return self
+
+        tls.HTTPSPost = guarded_post
         original = coordinator.ProviderRequestCoordinator.execute_direct_physical_request
         original_workflow = coordinator.ProviderRequestCoordinator.execute_physical_workflow
         service, _ = coordinator.upstream_service_identity_for_provider("tushare")
