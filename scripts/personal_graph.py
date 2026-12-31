@@ -4,7 +4,8 @@ import json
 import os
 import subprocess
 import time
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -338,6 +339,18 @@ def personal_sources(ticker=None, day=None, news=None):
         yield
 
 
+def _personal_dataflows_scope(config):
+    """Restore the exact process configuration before releasing budget ownership."""
+    if not config.get("analysis_budget_enabled", False):
+        return nullcontext()
+
+    from tradingagents.dataflows import config as dataflows
+
+    # The graph publishes run-specific keys. set_config merges, so it cannot
+    # remove a new asset signature or deadline when restoring the old settings.
+    return patch.object(dataflows, "_config", deepcopy(dataflows._config))
+
+
 def run(config, ticker, day, output_root, started, *, preparation=None):
     from tradingagents.analysis_budget import AnalysisBudgetStopped, analysis_preparation_scope
     from tradingagents.market_history.coordinator import capture_history_requests
@@ -421,6 +434,7 @@ def run(config, ticker, day, output_root, started, *, preparation=None):
             redirect_stderr(quiet),
             local_payloads(),
             analysis_preparation_scope(config),
+            _personal_dataflows_scope(config),
             personal_sources(ticker, day, news),
             personal_analyst_output_scope() as analyst_output,
             capture_history_requests(personal_full) as market_io,
