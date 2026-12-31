@@ -30,11 +30,12 @@ class SyntheticFeed:
             fields.split(",") if fields else ["ts_code", "ann_date", "end_date", "report_type"]
         )
         if endpoint == "stock_basic":
+            bank = self.symbol == "600919.SH"
             row = [
                 self.symbol,
                 self.symbol[:6],
-                "样本",
-                "制造",
+                "合成银行" if bank else "样本",
+                "银行" if bank else "制造",
                 "主板",
                 self.exchange,
                 "CNY",
@@ -87,7 +88,7 @@ class SyntheticFeed:
                 "f_ann_date": "20230420",
                 "end_date": "20221231",
                 "report_type": "1",
-                "comp_type": "1",
+                "comp_type": "2" if self.symbol == "600919.SH" else "1",
                 "update_flag": "1",
                 "total_assets": 1000,
                 "total_liab": 400,

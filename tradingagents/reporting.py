@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -1715,11 +1717,25 @@ def _write_report_tree(final_state, ticker, publication, output_language, supple
                                         language=output_language, timeout=announcement_timeout_seconds,
                                         remaining=announcement_remaining)
     documents["complete_report.md"] = localize_report(header, output_language) + news_selection_text + body + synthesis_text + trend_section + ('\n\n' + eastmoney_flow if eastmoney_flow else '') + rule_summary + appendix + supplemental_text + announcement
+    media = _personal_media.get()
+    if media is not None and media[0] is final_state:
+        documents["complete_report.md"] += media[1]
     return publish_report_export(publication, identity, output_language, documents, stages)
 
 
+_personal_media = ContextVar("personal_report_media", default=None)
 
-from contextvars import ContextVar
+
+@contextmanager
+def _personal_media_scope(report_state, section):
+    """Bind a checked local projection to one export. Never read media from graph state."""
+    token = _personal_media.set((report_state, section))
+    try:
+        yield
+    finally:
+        _personal_media.reset(token)
+
+
 _current_full_target = ContextVar("current_full_financial_target", default=None)
 """Offline candidate for a dedicated, deterministic financial-report section."""
 from decimal import Decimal

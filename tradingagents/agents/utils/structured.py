@@ -18,15 +18,21 @@ import json
 import logging
 import re
 from collections.abc import Callable, Mapping
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from langchain_core.messages import HumanMessage
+from langgraph import errors as graph_errors
 from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+_RUN_CONTROL_ERRORS = (CancelledError, graph_errors.GraphBubbleUp, graph_errors.NodeTimeoutError)
+# LangGraph 1.2.0–1.2.2 do not define this control signal.
+if hasattr(graph_errors, "NodeCancelledError"):
+    _RUN_CONTROL_ERRORS += (graph_errors.NodeCancelledError,)
 
 
 def submission_id_prefix(analyst: str) -> str:
@@ -203,6 +209,8 @@ def invoke_required_structured(
                 )
                 return RequiredStructuredResult(value=value, attempts=attempt)
             last_reason = reason or "none_parsed"
+        except _RUN_CONTROL_ERRORS:
+            raise  # Run control is never an invalid model response.
         except Exception as exc:  # noqa: BLE001 - classified without provider payloads
             last_reason = _structured_failure_reason(exc)
             response_diagnostics = diagnostics
@@ -289,6 +297,11 @@ def _unwrap_required_result(
     raw = result.get("raw")
     parsed = result.get("parsed")
     parsing_error = result.get("parsing_error")
+    if isinstance(parsing_error, BaseException) and (
+        not isinstance(parsing_error, Exception) or isinstance(parsing_error, _RUN_CONTROL_ERRORS)
+    ):
+        # An include_raw binding can return the control signal alongside a parsed value.
+        raise parsing_error
     metadata = getattr(raw, "response_metadata", {}) or {}
     tool_calls = getattr(raw, "tool_calls", ()) or ()
     raw_diagnostics = response_output_diagnostics(raw)

@@ -663,7 +663,7 @@ def _finalization_prompt(
 
     source_catalog, preview_omitted_evidence = _collected_evidence_preview(messages, ticker, trade_date)
     source_context = f"Allowed source refs and collected evidence:\n{source_catalog}\n\n"
-    if auxiliary_context:
+    if auxiliary_context and analyst != "news":
         source_context += (
             "Deterministic auxiliary observations (report commentary only; do not add "
             "material_claims, evidence_notes, source refs or rating premises from this section). "
@@ -897,6 +897,12 @@ def finalize_observed_unavailable_news(
                 issuer_unavailable = True
     if not issuer_unavailable:
         return None
+
+    from tradingagents.analysis_budget import active_budget
+
+    budget = active_budget()
+    if budget is not None:
+        budget.check()
 
     report, claims, notes = _normalize_submission(
         AnalystEvidenceReport(
