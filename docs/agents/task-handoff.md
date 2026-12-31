@@ -1,5 +1,7 @@
 # Current-task handoff template
 
+Start with the [project work log](work-log.md) for the current state, the last verified change and the next step. When pausing or switching sessions, refresh its summary and use the template below for task-specific details that must stay local.
+
 Use one current handoff for a paused task or a new session. Update it only in an authorized mutable location; keep historical evidence intact and link to it. Do not populate authorization fields from old context. If a contract seals the existing record, place a successor outside that inventory and link back.
 
 ```text

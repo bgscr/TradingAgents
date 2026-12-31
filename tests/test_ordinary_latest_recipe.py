@@ -1,5 +1,6 @@
 """Run the unchanged public PowerShell scripts against a transport-free synthetic latest worker."""
 
+import io
 import json
 import os
 import runpy
@@ -10,6 +11,7 @@ import tempfile
 import unittest
 import venv
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).absolute().parents[1]
 P = runpy.run_path(str(ROOT / "scripts/propose_ordinary_latest_recipe.py"))
@@ -23,6 +25,44 @@ def write(root, name, data):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     return target
+
+
+def historical_recipe(folder):
+    raw = H["git"](ROOT, ["cat-file", "blob", H["RELEASE"] + ":" + H["LOCK"]])
+    write(folder, H["LOCK"], raw)
+    return H["recipe"](folder)
+
+
+def reviewed_bytes(data, expected):
+    lf = data.replace(b"\r\n", b"\n")
+    chosen = next((b for b in (data, lf, lf.replace(b"\n", b"\r\n")) if H["sha"](b) == expected), None)
+    H["require"](chosen is not None, "unreviewed_parent_bytes")
+    return chosen
+
+
+def historical_proposal(folder):
+    """Run the real proposal against the digest-checked public parent, never live-tree inputs."""
+    release = H["RELEASE"]
+    pins = H["public"](historical_recipe(folder))
+    names = sorted(pins)
+    query = "".join(f"{release}:{name}\n" for name in names).encode("ascii")
+    stream = io.BytesIO(H["git"](ROOT, ["cat-file", "--batch"], query))
+    for name in names:
+        header = stream.readline().split()
+        H["require"](len(header) == 3 and header[1] == b"blob", "missing_reviewed_blob")
+        data = stream.read(int(header[2]))
+        H["require"](stream.read(1) == b"\n", "invalid_batch")
+        write(folder, name, reviewed_bytes(data, pins[name]))
+    H["require"](not stream.read(1), "invalid_batch")
+
+    # The added helper did not exist in the parent release. Its own review pins both source and bytes.
+    review = runpy.run_path(str(ROOT / "scripts/export_latest_source_review.py"))
+    helper = P["NEW_HELPER"]
+    data = H["git"](ROOT, ["cat-file", "blob", review["REVISION"] + ":" + helper])
+    H["require"](H["sha"](data) == review["HELPER_SHA"], "unreviewed_proposal_helper")
+    write(folder, helper, data)
+    with patch.dict(P["proposal"].__globals__, ROOT=folder):
+        return P["proposal"](), P["added_sources"]()
 
 
 def document(value):
@@ -90,12 +130,14 @@ def fixture_close():
 
 class ProposalContract(unittest.TestCase):
     def test_old_recipe_and_runtime_are_preserved_and_public_changes_are_exact(self):
-        old = H["recipe"](ROOT)
-        candidate = P["proposal"]()
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            candidate, additions = historical_proposal(parent)
+            old = H["recipe"](parent)
         old_public = H["public"](old)
         self.assertEqual(candidate["status"], "unapproved")
         self.assertEqual(
-            set(old_public) | set(P["added_sources"]()), set(candidate["public_project"])
+            set(old_public) | set(additions), set(candidate["public_project"])
         )
         self.assertEqual(len(old_public), 301)
         self.assertEqual(
@@ -120,13 +162,128 @@ class ProposalContract(unittest.TestCase):
                 P["proposed_close_bindings"](ticker, day, raw, digest)
 
 
+def reviewed_powershell(expected):
+    executable = shutil.which("pwsh.exe")
+    if not executable:
+        raise ValueError("reviewed_powershell_required: pwsh.exe not found")
+    try:
+        actual = H["sha"](Path(executable).read_bytes())
+    except OSError:
+        raise ValueError("reviewed_powershell_required: cannot read pwsh.exe") from None
+    if actual != expected:
+        raise ValueError(
+            f"reviewed_powershell_required: pwsh.exe SHA-256 mismatch (expected {expected}, actual {actual})"
+        )
+    return executable
+
+
+class PowerShellPrerequisite(unittest.TestCase):
+    def test_missing_or_unreadable_executable_is_not_a_hash_mismatch(self):
+        with patch.object(shutil, "which", return_value=None), self.assertRaisesRegex(
+            ValueError, "^reviewed_powershell_required: pwsh.exe not found$"
+        ):
+            reviewed_powershell("0" * 64)
+        with (
+            patch.object(shutil, "which", return_value="private-path"),
+            patch.object(Path, "read_bytes", side_effect=PermissionError("private-path")),
+            self.assertRaisesRegex(ValueError, "^reviewed_powershell_required: cannot read pwsh.exe$"),
+        ):
+            reviewed_powershell("0" * 64)
+
+    def test_only_an_exact_executable_digest_passes(self):
+        expected = H["sha"](b"reviewed")
+        actual = H["sha"](b"different")
+        with (
+            patch.object(shutil, "which", return_value="fixture") as which,
+            patch.object(Path, "read_bytes", side_effect=[b"different", b"reviewed"]),
+        ):
+            with self.assertRaises(ValueError) as error:
+                reviewed_powershell(expected)
+            self.assertEqual(
+                str(error.exception),
+                f"reviewed_powershell_required: pwsh.exe SHA-256 mismatch (expected {expected}, actual {actual})",
+            )
+            which.assert_called_once_with("pwsh.exe")
+            self.assertEqual(reviewed_powershell(expected), "fixture")
+
+
+@unittest.skipUnless(os.name == "nt", "requires the reviewed Windows Git reader")
+class PublicEntryContracts(unittest.TestCase):
+    """Exercise the pinned Python contracts without provisioning the PowerShell launcher."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.site = Path(temp.name)
+        self.recipe = historical_recipe(self.site)
+        self.pins = H["public"](self.recipe)
+
+    def member(self, name):
+        H["require"](name in self.pins, "public_parent_member_required")
+        data = H["git"](ROOT, ["cat-file", "blob", H["RELEASE"] + ":" + name])
+        return reviewed_bytes(data, self.pins[name])
+
+    def entry(self):
+        script = "scripts/analyze_mainland_bounded.py"
+        return runpy.run_path(str(write(self.site, script, self.member(script))))
+
+    def test_unmatched_file_on_disk_is_rejected_by_the_reviewed_policy(self):
+        policy = json.loads(self.member("config/ordinary-full-pair-policy.json"))
+        expected = policy["executable_sha256"]
+        marker = write(self.site, "not-an-executable.bin", b"synthetic unmatched file")
+        actual = H["sha"](marker.read_bytes())
+        self.assertNotEqual(actual, expected)
+        with patch.object(shutil, "which", return_value=str(marker)), self.assertRaises(ValueError) as error:
+            reviewed_powershell(expected)
+        self.assertEqual(
+            str(error.exception),
+            f"reviewed_powershell_required: pwsh.exe SHA-256 mismatch (expected {expected}, actual {actual})",
+        )
+
+    def test_proposal_contract_is_refused_before_reading_deployment(self):
+        proposal = P["describe_proposal"](self.recipe, self.pins, {}, {})
+        self.assertEqual(proposal["status"], "unapproved")
+        with self.assertRaisesRegex(RuntimeError, "release_contract"):
+            self.entry()["verify_release"](proposal, source=self.site)
+
+    def test_research_activation_requires_the_exact_reviewed_intake_postimage(self):
+        verify = self.entry()["research_policy"]
+        key = P["ACTIVATION"]
+        before = self.member(key)
+        after = P["proposed_source"](key, before, self.pins[key])
+        policy = write(self.site, key, before)
+        pins = dict(self.pins)
+        intake = P["INTAKE"]
+        proposed = P["proposed_source"](intake, self.member(intake), pins[intake])
+        pins[intake] = H["sha"](proposed)
+        self.assertEqual(pins[intake], P["INTAKE_AFTER"])
+
+        def index():
+            return {
+                "files": [{"root": "project", "relative": n, "sha256": v} for n, v in pins.items()]
+            }
+
+        with self.assertRaisesRegex(RuntimeError, "research_activation_unbound"):
+            verify(index())
+        policy.write_bytes(after)
+        with self.assertRaisesRegex(RuntimeError, "research_activation_changed"):
+            verify(index())
+        pins[key] = H["sha"](after)
+        accepted = verify(index())
+        self.assertEqual(accepted["mode"], "portfolio-research-v3")
+        self.assertEqual(accepted["budget"], [60, 3, 1200])
+        self.assertIs(accepted["search_enabled"], False)
+        self.assertEqual(accepted["sources"][intake], pins[intake])
+
 @unittest.skipUnless(
     os.name == "nt", "requires reviewed Windows PowerShell 7 and a local project runtime"
 )
 class LatestRecipe(unittest.TestCase):
-    @staticmethod
-    def historical_inputs(key):
-        return H["public"](H["recipe"](ROOT)), H["R"]["small_file"](ROOT / key, 500000)
+    @classmethod
+    def historical_inputs(cls, key):
+        pins = H["public"](H["recipe"](cls.parent))
+        H["require"](key in pins, "public_parent_member_required")
+        return pins, H["R"]["small_file"](cls.parent / key, 500000)
 
     @classmethod
     def setUpClass(cls):
@@ -136,10 +293,8 @@ class LatestRecipe(unittest.TestCase):
         cls.public = cls.root / "public"
         cls.prepare_public()
         cls.station = cls.root / "independent fixture inputs"
-        cls.pwsh = shutil.which("pwsh.exe")
         policy = json.loads((cls.public / "config/ordinary-full-pair-policy.json").read_bytes())
-        if not cls.pwsh or H["sha"](Path(cls.pwsh).read_bytes()) != policy["executable_sha256"]:
-            raise ValueError("reviewed_powershell_required")
+        cls.pwsh = reviewed_powershell(policy["executable_sha256"])
         cls.deps = Path(sys.executable).absolute().parents[1] / "Lib/site-packages"
         cls.env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR", "TEMP", "TMP")}
         cls.env.update(POWERSHELL_TELEMETRY_OPTOUT="1", DOTNET_CLI_TELEMETRY_OPTOUT="1")
@@ -152,42 +307,20 @@ class LatestRecipe(unittest.TestCase):
 
     @classmethod
     def prepare_public(cls):
-        cls.draft = P["proposal"]()
+        cls.parent = cls.root / "public parent"
+        cls.draft, additions = historical_proposal(cls.parent)
         cls.pins = cls.draft["public_project"]
-        # Never read the historical receipt or either private original, even if locally available.
         for name, digest in cls.pins.items():
-            if name in cls.draft["proposed_additions"]:
-                data = P["added_sources"]()[name]
+            if name in additions:
+                data = additions[name]
             else:
-                data = H["R"]["small_file"](ROOT / name, 32_000_000)
-            if name in P["CHANGED"]:
-                before = cls.draft["proposed_changes"][name]["before"]
-                if name == "scripts/full_calendar_cache.py":
-                    lf = data.replace(b"\r\n", b"\n")
-                    old = next(
-                        b for b in (data, lf, lf.replace(b"\n", b"\r\n")) if H["sha"](b) == before
-                    )
-                    write(cls.root / "frozen control", name, old)
-                data = P["proposed_source"](name, data, before)
-            lf = data.replace(b"\r\n", b"\n")
-            chosen = next(
-                (b for b in (data, lf, lf.replace(b"\n", b"\r\n")) if H["sha"](b) == digest), None
-            )
-            if chosen is None and name in {
-                "tradingagents/dataflows/current_statement_cache.py",
-                "tradingagents/dataflows/current_statement_diagnostics.py",
-            }:
-                # A clean checkout after Issue #7 has the newer pair. The v1
-                # control must still exercise the pinned historical file bytes.
-                raw = H["git"](ROOT, ["cat-file", "blob", H["RELEASE"] + ":" + name])
-                lf = raw.replace(b"\r\n", b"\n")
-                chosen = next(
-                    (b for b in (raw, lf, lf.replace(b"\n", b"\r\n")) if H["sha"](b) == digest),
-                    None,
-                )
-            if chosen is None:
-                raise ValueError("use_clean_reviewed_snapshot: " + name)
-            write(cls.public, name, chosen)
+                data = H["R"]["small_file"](cls.parent / name, 32_000_000)
+                if name in P["CHANGED"]:
+                    if name == "scripts/full_calendar_cache.py":
+                        write(cls.root / "frozen control", name, data)
+                    data = P["proposed_source"](name, data, cls.draft["proposed_changes"][name]["before"])
+            H["require"](H["sha"](data) == digest, "unreviewed_proposal_postimage")
+            write(cls.public, name, data)
 
     def setUp(self):
         self.site = self.root / self._testMethodName
@@ -376,35 +509,6 @@ class LatestRecipe(unittest.TestCase):
         ]
         with self.assertRaisesRegex(RuntimeError, "release_contract"):
             verify(self.draft, source=self.site)
-
-    def test_research_activation_requires_the_exact_reviewed_intake_postimage(self):
-        script = "scripts/analyze_mainland_bounded.py"
-        runner = write(self.site, script, (self.public / script).read_bytes())
-        verify = runpy.run_path(str(runner))["research_policy"]
-        key = P["ACTIVATION"]
-        after = (self.public / key).read_bytes()
-        before = after.replace(P["INTAKE_AFTER"].encode(), P["INTAKE_BEFORE"].encode())
-        self.assertEqual(H["sha"](before), self.draft["proposed_changes"][key]["before"])
-        policy = write(self.site, key, before)
-        pins = dict(self.pins)
-        pins[key] = H["sha"](before)
-
-        def index():
-            return {
-                "files": [{"root": "project", "relative": n, "sha256": v} for n, v in pins.items()]
-            }
-
-        with self.assertRaisesRegex(RuntimeError, "research_activation_unbound"):
-            verify(index())
-        policy.write_bytes(after)
-        with self.assertRaisesRegex(RuntimeError, "research_activation_changed"):
-            verify(index())
-        pins[key] = H["sha"](after)
-        accepted = verify(index())
-        self.assertEqual(accepted["mode"], "portfolio-research-v3")
-        self.assertEqual(accepted["budget"], [60, 3, 1200])
-        self.assertIs(accepted["search_enabled"], False)
-        self.assertEqual(accepted["sources"][P["INTAKE"]], self.pins[P["INTAKE"]])
 
     def test_historical_resolver_with_its_own_synthetic_inputs(self):
         # Independently provision a different, training-only historical profile. No latest

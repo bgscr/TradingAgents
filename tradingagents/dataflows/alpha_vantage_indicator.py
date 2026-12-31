@@ -147,7 +147,7 @@ def get_indicator(
         try:
             date_col_idx = header.index('time')
         except ValueError:
-            return f"Error: 'time' column not found in data for {indicator}. Available columns: {header}"
+            return "Error: Alpha Vantage invalid_indicator_columns"
 
         # Map internal indicator names to expected CSV column names from Alpha Vantage
         col_name_map = {
@@ -166,7 +166,7 @@ def get_indicator(
             try:
                 value_col_idx = header.index(target_col_name)
             except ValueError:
-                return f"Error: Column '{target_col_name}' not found for indicator '{indicator}'. Available columns: {header}"
+                return "Error: Alpha Vantage invalid_indicator_columns"
 
         result_data = []
         for line in lines[1:]:
@@ -210,6 +210,5 @@ def get_indicator(
         # fall back / emit the no-data sentinel instead of returning this as a
         # successful-looking error string.
         raise
-    except Exception as e:
-        print(f"Error getting Alpha Vantage indicator data for {indicator}: {e}")
-        return f"Error retrieving {indicator} data: {str(e)}"
+    except Exception:
+        return "Error: Alpha Vantage indicator_unavailable"

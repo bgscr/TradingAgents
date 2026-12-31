@@ -487,17 +487,29 @@ class TradingAgentsGraph:
         if self.callbacks:
             llm_kwargs["callbacks"] = self.callbacks
 
+        deep_kwargs = llm_kwargs.copy()
+        quick_kwargs = llm_kwargs.copy()
+
+        if self.config["llm_provider"].lower() == "openai":
+            from tradingagents.llm_clients import astra
+
+            if astra.native_endpoint(self.config.get("backend_url")):
+                if self.config["quick_think_llm"] == astra.MODEL:
+                    quick_kwargs.setdefault("reasoning_effort", astra.QUICK_EFFORT)
+                if self.config["deep_think_llm"] == astra.MODEL:
+                    deep_kwargs.setdefault("reasoning_effort", astra.DEEP_EFFORT)
+
         deep_client = create_llm_client(
             provider=self.config["llm_provider"],
             model=self.config["deep_think_llm"],
             base_url=self.config.get("backend_url"),
-            **llm_kwargs,
+            **deep_kwargs,
         )
         quick_client = create_llm_client(
             provider=self.config["llm_provider"],
             model=self.config["quick_think_llm"],
             base_url=self.config.get("backend_url"),
-            **llm_kwargs,
+            **quick_kwargs,
         )
 
         self.deep_thinking_llm = deep_client.get_llm()
@@ -695,7 +707,10 @@ class TradingAgentsGraph:
             from tradingagents.analysis_budget import coerce_output_token_limit
 
             if provider != "deepseek":
-                raise ValueError("llm_max_output_tokens currently requires DeepSeek")
+                from tradingagents.llm_clients.astra import supports_output_limit
+
+                if not supports_output_limit(self.config):
+                    raise ValueError("llm_max_output_tokens requires DeepSeek or a supported OpenAI profile")
             kwargs["max_tokens"] = coerce_output_token_limit(output_limit)
 
         return kwargs
