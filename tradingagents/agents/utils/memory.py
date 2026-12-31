@@ -8,9 +8,17 @@ import sqlite3
 import stat
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
+from datetime import date
 from pathlib import Path
 from typing import Any
+
+from tradingagents.agents.utils.rating import RATINGS_5_TIER
+from tradingagents.dataflows.utils import safe_ticker_component
+
+
+class MemoryFormatError(ValueError):
+    """The legacy Markdown log cannot represent this entry safely."""
 
 
 class TradingMemoryLog:
@@ -23,21 +31,17 @@ class TradingMemoryLog:
 
     _LOCK_TIMEOUT_SECONDS = 10.0
     # Legacy Markdown framing. Keep the exact bytes of untouched entries.
-    _SEPARATOR = "\n\n<!-- ENTRY_END -->\n\n"
-    _BLOCK_END = re.compile(_SEPARATOR.replace("\n", r"\r?\n"))
+    _END_MARKER = "<!-- ENTRY_END -->"
+    _SEPARATOR = f"\n\n{_END_MARKER}\n\n"
+    # Match one framing newline style per block. Otherwise the separator
+    # can absorb a final prose CR and silently drop it during resolution.
+    _BLOCK_END = re.compile(rf"(\r?\n)\1{re.escape(_END_MARKER)}\1\1")
     _ADVISORY_REFLECTION_HEADER = "ADVISORY COMMENTARY (REFLECTION)"
-    _REFLECTION_HEADER_PATTERN = (
-        rf"(?:{re.escape(_ADVISORY_REFLECTION_HEADER)}|REFLECTION)"
+    _ENTRY_START = re.compile(r"\[([^\r\n]+)\](\r?\n)\2DECISION:\2")
+    _REFLECTION_START = re.compile(
+        rf"(\r?\n)\1(?:{re.escape(_ADVISORY_REFLECTION_HEADER)}|REFLECTION):\1"
     )
-    # Precompiled patterns — avoids re-compilation on every load_entries() call
-    _DECISION_RE = re.compile(
-        rf"DECISION:\n(.*?)(?=\n{_REFLECTION_HEADER_PATTERN}:|\Z)",
-        re.DOTALL,
-    )
-    _REFLECTION_RE = re.compile(
-        rf"{_REFLECTION_HEADER_PATTERN}:\n(.*?)$",
-        re.DOTALL,
-    )
+    _OUTCOME = re.compile(r"[+-][0-9]+\.[0-9]% \| [+-][0-9]+\.[0-9]% \| [1-9][0-9]*d")
 
     def __init__(self, config: dict = None):
         cfg = config or {}
@@ -100,6 +104,11 @@ class TradingMemoryLog:
         if not self._log_path:
             return
 
+        self._validate_key(trade_date, ticker)
+        if type(rating) is not str or rating not in RATINGS_5_TIER:
+            raise MemoryFormatError("invalid memory rating")
+        self._validate_text(final_trade_decision)
+
         def append(blocks: list[str]) -> str | None:
             prefix = f"[{trade_date} | {ticker} |"
             for block in blocks:
@@ -107,28 +116,30 @@ class TradingMemoryLog:
                 if tag.startswith(prefix) and tag.endswith("| pending]"):
                     return None
             tag = f"[{trade_date} | {ticker} | {rating} | pending]"
-            entry = f"{tag}\n\nDECISION:\n{final_trade_decision}{self._SEPARATOR}"
-            return "".join(blocks) + entry.replace("\n", os.linesep)
+            header = f"{tag}\n\nDECISION:\n".replace("\n", os.linesep)
+            separator = self._SEPARATOR.replace("\n", os.linesep)
+            return "".join(blocks) + header + final_trade_decision + separator
 
         self._mutate(append)
 
     # --- Read path (Phase A) ---
 
     def load_entries(self) -> list[dict]:
-        """Parse all entries from log. Returns list of dicts."""
+        """Read complete, recognized blocks only. Legacy framing cannot prove origin."""
         if not self._log_path or self._file_info(self._log_path) is None:
             return []
         # On Windows an open reader can prevent replacement. Avoid creating
         # lock files on read-only paths that have never used this protocol.
         lock = self._locked() if os.name == "nt" and self._lock_path.exists() else nullcontext()
         with lock:
-            text = self._log_path.read_text(encoding="utf-8")
-        raw_entries = [e.strip() for e in text.split(self._SEPARATOR) if e.strip()]
+            text = self._read_log(self._log_path)
         entries = []
-        for raw in raw_entries:
-            parsed = self._parse_entry(raw)
-            if parsed:
-                entries.append(parsed)
+        start = 0
+        for match in self._BLOCK_END.finditer(text):
+            # Never feed a malformed block to reflection or past context.
+            with suppress(MemoryFormatError):
+                entries.append(self._parse_entry(text[start : match.start()], match[1]))
+            start = match.end()
         return entries
 
     def get_pending_entries(self) -> list[dict]:
@@ -193,11 +204,19 @@ class TradingMemoryLog:
         prepared = {}
         for update in updates:
             key = (update["trade_date"], update["ticker"])
-            prepared[key] = (
-                f"{update['raw_return']:+.1%} | {update['alpha_return']:+.1%}"
-                f" | {update['holding_days']}d]",
-                update["reflection"],
-            )
+            self._validate_key(*key)
+            reflection = update["reflection"]
+            self._validate_text(reflection)
+            raw, alpha, days = update["raw_return"], update["alpha_return"], update["holding_days"]
+            if type(raw) not in (float, int) or type(alpha) not in (float, int) or type(days) is not int:
+                raise MemoryFormatError("invalid memory outcome")
+            try:
+                result = f"{raw:+.1%} | {alpha:+.1%} | {days}d"
+            except (OverflowError, ValueError):
+                raise MemoryFormatError("invalid memory outcome") from None
+            if not self._OUTCOME.fullmatch(result):
+                raise MemoryFormatError("invalid memory outcome")
+            prepared[key] = (result, reflection)
 
         def resolve(blocks: list[str]) -> str | None:
             changed = False
@@ -214,12 +233,10 @@ class TradingMemoryLog:
                 newline = "\r\n" if tag.endswith("\r") else "\n"
                 separator = self._SEPARATOR.replace("\n", newline)
                 decision = self._BLOCK_END.sub("", body, count=1)
-                commentary = (
-                    f"\n\n{self._ADVISORY_REFLECTION_HEADER}:\n{reflection}"
-                ).replace("\n", newline)
+                header = f"\n\n{self._ADVISORY_REFLECTION_HEADER}:\n".replace("\n", newline)
                 blocks[i] = (
-                    f"[{date} | {ticker} | {rating} | {result}{newline}"
-                    f"{decision}{commentary}{separator}"
+                    f"[{date} | {ticker} | {rating} | {result}]{newline}"
+                    f"{decision}{header}{reflection}{separator}"
                 )
                 changed = True
             if not changed:
@@ -229,6 +246,13 @@ class TradingMemoryLog:
         self._mutate(resolve)
 
     # --- Local publication ---
+
+    @staticmethod
+    def _read_log(path: Path) -> str:
+        try:
+            return path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            raise MemoryFormatError("invalid UTF-8 memory log") from None
 
     @staticmethod
     def _file_info(path: Path) -> os.stat_result | None:
@@ -272,17 +296,16 @@ class TradingMemoryLog:
         with self._locked():
             path = self._log_path
             original = self._file_info(path)
-            text = path.read_bytes().decode("utf-8") if original is not None else ""
+            text = self._read_log(path) if original is not None else ""
             blocks = []
             start = 0
             for match in self._BLOCK_END.finditer(text):
-                block = text[start:match.end()]
-                if self._parse_entry(block.partition("\n")[0]) is None:
-                    raise ValueError("unrecognized memory entry")
-                blocks.append(block)
+                # Validate the entire block before even a rotation can discard it.
+                self._parse_entry(text[start : match.start()], match[1])
+                blocks.append(text[start : match.end()])
                 start = match.end()
             if start != len(text):
-                raise ValueError("incomplete or unrecognized memory log")
+                raise MemoryFormatError("incomplete or unrecognized memory log")
             updated = edit(blocks)
             if updated is not None:
                 self._publish(path, original, updated.encode("utf-8"))
@@ -363,31 +386,73 @@ class TradingMemoryLog:
             kept.append(block)
         return kept
 
-    def _parse_entry(self, raw: str) -> dict | None:
-        lines = raw.strip().splitlines()
-        if not lines:
-            return None
-        tag_line = lines[0].strip()
-        if not (tag_line.startswith("[") and tag_line.endswith("]")):
-            return None
-        fields = [f.strip() for f in tag_line[1:-1].split("|")]
-        if len(fields) < 4:
-            return None
-        entry = {
-            "date": fields[0],
-            "ticker": fields[1],
-            "rating": fields[2],
-            "pending": fields[3] == "pending",
-            "raw": fields[3] if fields[3] != "pending" else None,
-            "alpha": fields[4] if len(fields) > 4 else None,
-            "holding": fields[5] if len(fields) > 5 else None,
+    @staticmethod
+    def _validate_key(trade_date: str, ticker: str) -> None:
+        if type(trade_date) is str and type(ticker) is str:
+            try:
+                safe_ticker_component(ticker)
+                if date.fromisoformat(trade_date).isoformat() == trade_date:
+                    return
+            except ValueError:
+                pass
+        raise MemoryFormatError("invalid memory date or ticker")
+
+    @classmethod
+    def _validate_text(cls, text: str) -> None:
+        # Older readers use universal newlines, splitlines() and unanchored
+        # reflection searches. A final CR could merge with the framing LF.
+        if (
+            type(text) is not str
+            or not text.strip()
+            or text.endswith("\r")
+            or cls._END_MARKER in text
+            or re.search(r"[\x00\ud800-\udfff]", text)
+        ):
+            raise MemoryFormatError("empty or ambiguous memory text")
+        headings = ("REFLECTION:", f"{cls._ADVISORY_REFLECTION_HEADER}:")
+        for line in text.splitlines():
+            line = line.strip()
+            if (
+                line.startswith(("DECISION:", *headings))
+                or line.endswith(headings)
+                or (line.startswith("[") and line.endswith("]") and line.count("|") >= 3)
+            ):
+                raise MemoryFormatError("reserved memory heading or tag in text")
+
+    @classmethod
+    def _parse_entry(cls, raw: str, newline: str) -> dict:
+        """Parse one complete block without normalizing either prose field."""
+        header = cls._ENTRY_START.match(raw)
+        if not header or header[2] != newline:
+            raise MemoryFormatError("unrecognized memory entry")
+        fields = header[1].split(" | ", 3)
+        if len(fields) != 4 or fields[2] not in RATINGS_5_TIER:
+            raise MemoryFormatError("invalid memory tag")
+        day, ticker, rating, outcome = fields
+        cls._validate_key(day, ticker)
+        decision = raw[header.end() :]
+        pending = outcome == "pending"
+        raw_return = alpha = holding = None
+        reflection = ""
+        if not pending:
+            boundary = cls._REFLECTION_START.search(decision)
+            if not cls._OUTCOME.fullmatch(outcome) or not boundary or boundary[1] != newline:
+                raise MemoryFormatError("invalid resolved memory entry")
+            raw_return, alpha, holding = outcome.split(" | ")
+            decision, reflection = decision[: boundary.start()], decision[boundary.end() :]
+            cls._validate_text(reflection)
+        cls._validate_text(decision)
+        return {
+            "date": day,
+            "ticker": ticker,
+            "rating": rating,
+            "pending": pending,
+            "raw": raw_return,
+            "alpha": alpha,
+            "holding": holding,
+            "decision": decision,
+            "reflection": reflection,
         }
-        body = "\n".join(lines[1:]).strip()
-        decision_match = self._DECISION_RE.search(body)
-        reflection_match = self._REFLECTION_RE.search(body)
-        entry["decision"] = decision_match.group(1).strip() if decision_match else ""
-        entry["reflection"] = reflection_match.group(1).strip() if reflection_match else ""
-        return entry
 
     def _format_full(self, e: dict) -> str:
         raw = e["raw"] or "n/a"
