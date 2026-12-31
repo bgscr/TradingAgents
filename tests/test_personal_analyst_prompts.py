@@ -64,6 +64,9 @@ def _prompts_for_mode(tmp_path, monkeypatch, mode, *, evidence=EVIDENCE, draft=D
             self.graph = SimpleNamespace(with_config=lambda **kwargs: self.graph)
 
         def propagate(self, ticker, day):
+            return self._run_graph(ticker, day)
+
+        def _run_graph(self, ticker, day):
             for analyst, create, tool in ANALYSTS:
                 observed[analyst] = {}
                 messages = _tool_exchange(
@@ -86,7 +89,15 @@ def _prompts_for_mode(tmp_path, monkeypatch, mode, *, evidence=EVIDENCE, draft=D
         tmp_path,
         (time.time(), time.monotonic()),
     )
+    diagnostics = receipt.get("failure_diagnostics")
+    assert receipt.get("error") == "research_budget_or_transport_stopped", diagnostics
     assert receipt["stop_reason"] == "deadline_exceeded"
+    assert receipt["stop_stage"] == "graph_execution"
+    assert receipt["status"] == "failed" and receipt["report_written"] is False
+    assert receipt["rating_status"] == "unavailable"
+    if mode == "full":
+        assert diagnostics["last_entered_stage"] == "graph_execution"
+        assert diagnostics["category"] == "budget_stopped"
     return observed
 
 
