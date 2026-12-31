@@ -35,7 +35,7 @@ dependencies = [
     "tomli>=2.0.1; python_version < '3.11'",
     "exceptiongroup>=1.2.0; python_version < '3.11'",
     "lxml==6.1.1",
-    "akshare>=1.18.64,<=1.18.73",
+    "akshare>=1.18.64,<=1.18.91",
     "baostock>=0.8.9",
     "yfinance>=1.4.1",
 ]
