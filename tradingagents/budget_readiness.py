@@ -55,12 +55,20 @@ def _file_stamp(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _regular_file(path, *, required=False):
+def _lstat_if_present(path):
     try:
-        info = path.lstat()
-    except FileNotFoundError:
+        return path.lstat()
+    except FileNotFoundError as exc:
+        if getattr(exc, "winerror", None) not in (None, 2, 3):
+            raise
+        return None
+
+
+def _regular_file(path, *, required=False):
+    info = _lstat_if_present(path)
+    if info is None:
         if required:
-            raise _ReadFailure("missing") from None
+            raise _ReadFailure("missing")
         return None
     if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
             or getattr(info, "st_file_attributes", 0) & 0x400):
@@ -69,10 +77,23 @@ def _regular_file(path, *, required=False):
 
 
 def _database_state(path):
-    for parent in path.parents:
-        info = parent.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+    missing_parent = False
+    for parent in reversed(path.parents):
+        info = _lstat_if_present(parent)
+        if info is None:
+            if parent == parent.parent:
+                raise _ReadFailure("corrupt_or_unreadable")
+            missing_parent = True
+            continue
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise _ReadFailure("unsafe_database_path")
+        if missing_parent:
+            raise _ReadFailure("concurrent_database_state")
+    if missing_parent:
+        if _lstat_if_present(path) is None:
+            raise _ReadFailure("missing")
+        # A file appeared below an ancestor that we could not validate.
+        raise _ReadFailure("concurrent_database_state")
     state = {suffix: _regular_file(Path(str(path) + suffix), required=(suffix == ""))
              for suffix in ("", "-wal", "-shm", "-journal")}
     if state["-journal"] is not None:
@@ -95,7 +116,12 @@ def _stable_database(path):
     try:
         yield path
     finally:
-        after = _database_state(path)
+        try:
+            after = _database_state(path)
+        except _ReadFailure as exc:
+            if exc.args == ("missing",):
+                raise _ReadFailure("concurrent_database_state") from None
+            raise
         if after[""] != before[""]:
             raise _ReadFailure("concurrent_database_state")
         for suffix in ("-wal", "-shm"):

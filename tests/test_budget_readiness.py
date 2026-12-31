@@ -370,6 +370,94 @@ def test_financial_config_and_identity_are_bound_separately(config, identity):
     assert len([issue for issue in report.issues if issue.location.startswith("financial.")]) == 3
 
 
+@pytest.mark.parametrize("case,expected", [
+    ("absent_parents", "missing"),
+    ("absent_file", "missing"),
+    ("parent_is_file", "unsafe_database_path"),
+    ("reparse_parent", "unsafe_database_path"),
+    ("damaged_db", "corrupt_or_unreadable"),
+    ("parent_access_denied", "corrupt_or_unreadable"),
+    ("file_access_denied", "corrupt_or_unreadable"),
+    ("sqlite_open_denied", "corrupt_or_unreadable"),
+    ("unavailable_volume", "corrupt_or_unreadable"),
+])
+def test_financial_database_path_classification(config, identity, tmp_path, monkeypatch, case, expected):
+    publish_calendar(config)
+    parent = tmp_path / "statement-store"
+    directory = parent / "cache"
+    database = directory / "current-financial-statements.sqlite3"
+    config["data_cache_dir"] = str(directory)
+    if case == "parent_is_file":
+        parent.write_bytes(b"regular file")
+    elif case != "absent_parents":
+        directory.mkdir(parents=True)
+        if case == "sqlite_open_denied":
+            publish_statements(config, identity)
+        elif case != "absent_file":
+            database.write_bytes(b"not a SQLite database")
+    before = tree_bytes(tmp_path)
+    forbid_runtime_io(monkeypatch)
+    with monkeypatch.context() as probe:
+        original = Path.lstat
+
+        def lstat(path):
+            if case == "reparse_parent" and path == parent:
+                from types import SimpleNamespace
+                return SimpleNamespace(st_mode=original(path).st_mode, st_file_attributes=0x400)
+            if (case == "parent_access_denied" and path == parent
+                    or case == "file_access_denied" and path == database):
+                raise PermissionError("synthetic permission denial")
+            if case == "unavailable_volume" and path == Path(database.anchor):
+                raise FileNotFoundError("synthetic volume unavailable")
+            return original(path)
+
+        probe.setattr(Path, "lstat", lstat)
+        if case == "sqlite_open_denied":
+            connect = sqlite3.connect
+            denied = []
+
+            def deny_cache_open(target, *args, **kwargs):
+                if target == database.as_uri() + "?mode=ro":
+                    denied.append(target)
+                    raise sqlite3.OperationalError("synthetic failure to open cache")
+                return connect(target, *args, **kwargs)
+
+            probe.setattr(sqlite3, "connect", deny_cache_open)
+        report = financial_report(config, identity)
+        if case == "sqlite_open_denied":
+            assert denied
+    assert {item for item in report.issues if item.location.startswith("financial.")} == {
+        readiness.BudgetReadinessIssue("financial." + tool, expected) for tool in TOOL_ENDPOINTS
+    }
+    assert not any(item.location.startswith("financial.") for item in report.checked)
+    assert tree_bytes(tmp_path) == before
+
+
+def test_disappearing_database_is_a_snapshot_change(tmp_path):
+    path = tmp_path / "cache.sqlite3"
+    path.touch()
+    with pytest.raises(readiness._ReadFailure, match="^concurrent_database_state$"), readiness._stable_database(path):
+        path.rename(tmp_path / "moved.sqlite3")
+
+
+@pytest.mark.parametrize("missing_level", ["parent", "grandparent"])
+def test_appearing_database_does_not_skip_parent_checks(tmp_path, monkeypatch, missing_level):
+    database = tmp_path / "new-parent" / "cache" / "statements.sqlite3"
+    database.parent.mkdir(parents=True)
+    database.touch()
+    missing = database.parent if missing_level == "parent" else database.parent.parent
+    original = Path.lstat
+
+    def initially_absent(path):
+        if path == missing:
+            raise FileNotFoundError("synthetic lookup before directory appeared")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", initially_absent)
+    with pytest.raises(readiness._ReadFailure, match="^concurrent_database_state$"), readiness._stable_database(database):
+        pytest.fail("an unverified ancestor was accepted")
+
+
 def test_registry_artifact_resolves_authoritative_identity(config, identity, tmp_path):
     publish_calendar(config)
     registry = {"schema_version": "1.0", "registry_id": "synthetic", "rows": [{
