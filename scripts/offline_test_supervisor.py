@@ -1,8 +1,9 @@
 """One-shot launcher for a trusted external offline test supervisor.
 
 The trusted controller imports this module from its own reviewed installation,
-creates a fresh adapter and calls run(). Never load an adapter from the test
-tree, command line or environment. There is no local execution fallback.
+creates a fresh adapter for one reviewed group and calls run(). Never take
+the group or adapter from the test tree, command line or environment.
+There is no local execution fallback.
 """
 
 from abc import ABC, abstractmethod
@@ -12,7 +13,7 @@ from pathlib import Path
 from threading import Lock
 from typing import final
 
-from scripts.offline_test_policy import IsolationMonitor, OfflineTestPlan
+from scripts.offline_test_policy import IsolationMonitor, OfflineTestGroup, OfflineTestPlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,8 +52,21 @@ class OfflineTestSupervisor(IsolationMonitor, ABC):
     properties. Refuse the run if the external service cannot prove them.
     """
 
-    def __init__(self, *, root: Path, source: Path, interpreter: Path) -> None:
+    # Each reviewed adapter class pins one group independently of the request.
+    # Only separately qualified whole-tree controllers may select the startup
+    # and concurrency groups. A no-descendants adapter must never select them.
+    _AUTHORIZED_GROUP = OfflineTestGroup.FULL
+
+    def __init__(
+        self,
+        *,
+        root: Path,
+        source: Path,
+        interpreter: Path,
+        group: OfflineTestGroup = OfflineTestGroup.FULL,
+    ) -> None:
         self._paths = root, source, interpreter
+        self._group = group
         self._claim = Lock()
 
     @final
@@ -65,7 +79,10 @@ class OfflineTestSupervisor(IsolationMonitor, ABC):
 
         try:
             root, source, interpreter = self._paths
-            plan = OfflineTestPlan(root, monitor=self)
+            group = self._group
+            if group is not type(self)._AUTHORIZED_GROUP:
+                raise ValueError("unauthorized offline test group")
+            plan = OfflineTestPlan(root, monitor=self, group=group)
             _check_layout(root, source, interpreter)
             launch = OfflineLaunch(
                 root=root,
@@ -93,9 +110,11 @@ class OfflineTestSupervisor(IsolationMonitor, ABC):
     def _verify_launch(self, launch: OfflineLaunch) -> bool:
         """Bind this session to the exact request before starting any child.
 
-        Independently verify the pinned interpreter and dependencies, clean
-        read-only source as cwd, private root without aliases, fixed argv,
-        replacement environment and absence of inherited host handles.
+        Independently bind the authorized commit and clean read-only source
+        as cwd, pytest config and hooks, interpreter and dependencies, exact
+        group argv, descendant policy, private root without aliases, replacement
+        environment and absence of inherited host handles. Refuse missing or
+        mismatched modules or test nodes. Never drop a selector or fall back.
         """
 
     @abstractmethod
