@@ -24,7 +24,7 @@ def packet(root, name, value):
 @pytest.fixture
 def exchange(core):  # noqa: F811
     receipt = json.loads((core / "status.json").read_bytes())
-    receipt.update(admitted_attempts=8, rating_status="fixture", full_data_acceptance=False)
+    receipt.update(admitted_attempts=8, full_data_acceptance=False)
     (core / "status.json").write_text(json.dumps(receipt), encoding="utf8")
     feed = {
         "contract": "myagentsearch-candidates.v1",
