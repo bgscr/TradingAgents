@@ -140,8 +140,8 @@ def assert_replay_rejected(result, reason):
     assert result["checks"]["replay"]["reason"] == reason
     assert result["stage"] == "replay"
     assert result["request_count"] == 0
-    assert result["checks"]["parser"]["status"] == "not_started"
-    assert result["checks"]["production"]["status"] == "not_started"
+    for stage in ("network", "http", "decode", "retention", "parser", "adapter", "production"):
+        assert result["checks"][stage]["status"] == "not_started", stage
     assert "artifact_sha256" not in result
     assert result["acceptance_passed"] is False
 
@@ -159,7 +159,7 @@ def test_replay_missing_body_is_a_reported_failure(tmp_path, bounded_page):
     assert receipt.read_bytes() == original_receipt
 
 
-def test_replay_rejects_changed_retained_bytes(tmp_path, bounded_page):
+def test_replay_rejects_changed_retained_bytes(tmp_path, monkeypatch, bounded_page):
     page, bodies = bounded_page
     captured = diagnostic.capture(tmp_path, get=page("600895"), **SCOPE)
     assert captured["capture_passed"] is True
@@ -177,6 +177,11 @@ def test_replay_rejects_changed_retained_bytes(tmp_path, bounded_page):
     body.write_bytes(changed)
     assert_replay_rejected(diagnostic.replay(tmp_path, **SCOPE), "retained_body_digest_mismatch")
     assert receipt.read_bytes() == original_receipt
+    # The receipt's two digests still agree with each other, but the body changed.
+    replay = _rejected_cli_replay(
+        tmp_path, monkeypatch, "news-content", "retained_body_digest_mismatch", content_source_passed=True,
+    )
+    assert_replay_rejected(replay, "retained_body_digest_mismatch")
 
 
 @pytest.fixture
@@ -418,15 +423,112 @@ def test_cli_news_content_accepts_current_capture_and_exact_replay(tmp_path, ver
     assert receipt["selection"]["coverage"] == "unknown"
 
 
+def _rejected_cli_replay(tmp_path, monkeypatch, mode, reason, *, content_source_passed):
+    from curl_cffi import requests as curl_requests
+
+    from tests.test_news_diagnostic import _news_cli
+
+    path = tmp_path / "capture.json"
+    evidence = path.read_bytes()
+    body = (tmp_path / "public-response.bin").read_bytes()
+    transport = Mock(side_effect=pytest.fail.Exception("unexpected replay transport"))
+    monkeypatch.setattr(curl_requests, "get", transport)
+    output = tmp_path / "replay"
+    code, replay = _news_cli(monkeypatch, output, replay=tmp_path, mode=mode)
+    transport.assert_not_called()
+    reservation = json.loads((output / "reservation.json").read_bytes())
+    assert reservation["live"] is False
+    assert reservation["physical_request_limit"] == 0
+    assert reservation["acceptance_mode"] == mode
+    assert reservation["ticker"] == SCOPE["ticker"]
+    assert reservation["transport"] == SCOPE["transport"]
+    assert reservation["window"] == {"start": SCOPE["start"], "end": SCOPE["end"]}
+    assert replay["contract"] == "news-production-diagnostic-v4"
+    assert replay["replay_kind"] == "exact_bytes"
+    assert replay["qualification_authority"] is False
+    assert replay["checks"]["replay"]["status"] == "failed"
+    assert replay["checks"]["replay"]["reason"] == reason
+    assert replay["acceptance_passed"] is False
+    assert code == 1
+    assert replay["acceptance"] == {
+        "mode": mode, "passed": False,
+        "goals": {"original-text": False, "news-content": False},
+        "content_source_passed": content_source_passed,
+    }
+    assert path.read_bytes() == evidence
+    assert (tmp_path / "public-response.bin").read_bytes() == body
+    assert not (output / "capture.json").exists()
+    assert not (output / "public-response.bin").exists()
+    assert not (output / "public-projection.txt").exists()
+    return replay
+
+
+def test_cli_window_mismatch_stops_before_replay(tmp_path, monkeypatch, verified_capture, capsys):
+    from curl_cffi import requests as curl_requests
+
+    from tests.test_news_diagnostic import _news_cli
+
+    verified_capture["window"]["start"] = "2026-10-06"
+    evidence = json.dumps(verified_capture).encode()
+    (tmp_path / "capture.json").write_bytes(evidence)
+    body = (tmp_path / "public-response.bin").read_bytes()
+    forbidden = Mock(side_effect=pytest.fail.Exception("unexpected replay or transport"))
+    monkeypatch.setattr(diagnostic, "_replay", forbidden)
+    monkeypatch.setattr(curl_requests, "get", forbidden)
+    output = tmp_path / "replay"
+    with pytest.raises(SystemExit) as exc:
+        _news_cli(monkeypatch, output, replay=tmp_path, mode="news-content")
+    assert exc.value.code == 2
+    assert "capture window does not match replay" in capsys.readouterr().err
+    forbidden.assert_not_called()
+    assert not output.exists() or not any(output.iterdir())
+    assert (tmp_path / "capture.json").read_bytes() == evidence
+    assert (tmp_path / "public-response.bin").read_bytes() == body
+
+
+@pytest.mark.parametrize("field", ["saved_body_sha256", "response_sha256"])
+def test_cli_rejects_inconsistent_body_digests_before_parsing(tmp_path, monkeypatch, verified_capture, field):
+    receipt = verified_capture | {field: "0" * 64}
+    (tmp_path / "capture.json").write_bytes(json.dumps(receipt).encode())
+    replay = _rejected_cli_replay(
+        tmp_path, monkeypatch, "news-content", "retained_body_digest_mismatch", content_source_passed=False,
+    )
+    assert_replay_rejected(replay, "retained_body_digest_mismatch")
+
+
+def _assert_offline_recomputation(replay, original, body, *, changed=None):
+    assert replay["checks"]["network"]["reason"] == "offline_fixture"
+    assert replay["request_count"] == 1  # One fixture read, no physical requests.
+    for name in ("network", "http", "decode", "retention", "parser", "adapter", "production"):
+        assert replay["checks"][name]["status"] == "passed", name
+    for field in (
+        "ticker", "transport", "source_bindings", "request_fingerprint", "window",
+        "artifact_sha256", "adapter_frame_sha256",
+    ):
+        assert replay[f"same_{field}"] is (field != changed), field
+        assert replay[field] == original[field], field
+    assert replay["response_sha256"] == original["saved_body_sha256"] == hashlib.sha256(body).hexdigest()
+
+
+@pytest.mark.parametrize("mode", ["original-text", "news-content"])
+@pytest.mark.parametrize("field", ["adapter_frame_sha256", "artifact_sha256"])
+def test_cli_rejects_changed_replay_evidence(tmp_path, monkeypatch, verified_capture, mode, field):
+    # A well-formed digest passes the source check. Only recomputation exposes the change.
+    receipt = verified_capture | {field: "0" * 64}
+    assert receipt[field] != verified_capture[field]
+    (tmp_path / "capture.json").write_bytes(json.dumps(receipt).encode())
+    body = (tmp_path / "public-response.bin").read_bytes()
+    replay = _rejected_cli_replay(tmp_path, monkeypatch, mode, f"{field}_mismatch", content_source_passed=True)
+    _assert_offline_recomputation(replay, verified_capture, body, changed=field)
+    assert replay["source_capture_passed"] is True
+
+
 @pytest.mark.parametrize("change", ["missing", "failed"])
 @pytest.mark.parametrize("stage", [
     "network", "http", "decode", "retention", "parser", "adapter", "production", "receipt",
 ])
 def test_cli_content_requires_every_capture_stage(tmp_path, monkeypatch, verified_capture, stage, change):
-    from curl_cffi import requests as curl_requests
-
     from scripts.diagnose_public_news import _acceptance
-    from tests.test_news_diagnostic import _news_cli
 
     receipt = verified_capture
     assert _acceptance(receipt, "news-content")["passed"] is True
@@ -436,45 +538,13 @@ def test_cli_content_requires_every_capture_stage(tmp_path, monkeypatch, verifie
     else:
         receipt["checks"][stage] = {"status": "failed"}
     assert _acceptance(receipt, "news-content")["passed"] is False
-    path = tmp_path / "capture.json"
-    evidence = json.dumps(receipt).encode()
-    path.write_bytes(evidence)
+    (tmp_path / "capture.json").write_bytes(json.dumps(receipt).encode())
     body = (tmp_path / "public-response.bin").read_bytes()
-
-    transport = Mock(side_effect=pytest.fail.Exception("unexpected replay transport"))
-    monkeypatch.setattr(curl_requests, "get", transport)
-    output = tmp_path / "replay"
-    code, replay = _news_cli(monkeypatch, output, replay=tmp_path, mode="news-content")
-    transport.assert_not_called()
-    reservation = json.loads((output / "reservation.json").read_bytes())
-    assert reservation["live"] is False
-    assert reservation["physical_request_limit"] == 0
-    assert replay["checks"]["network"]["reason"] == "offline_fixture"
-    assert replay["replay_kind"] == "exact_bytes"
-    for name in ("network", "http", "decode", "retention", "parser", "adapter", "production"):
-        assert replay["checks"][name]["status"] == "passed", name
-    for field in (
-        "ticker", "transport", "source_bindings", "request_fingerprint", "window",
-        "artifact_sha256", "adapter_frame_sha256",
-    ):
-        assert replay[f"same_{field}"] is True, field
-        assert replay[field] == receipt[field], field
-    assert replay["response_sha256"] == receipt["saved_body_sha256"] == hashlib.sha256(body).hexdigest()
-    assert replay["qualification_authority"] is False
+    replay = _rejected_cli_replay(
+        tmp_path, monkeypatch, "news-content", "source_capture_failed", content_source_passed=False,
+    )
+    _assert_offline_recomputation(replay, receipt, body)
     assert replay["source_capture_passed"] is False
-    assert replay["checks"]["replay"]["status"] == "failed"
-    assert replay["checks"]["replay"]["reason"] == "source_capture_failed"
-    assert replay["acceptance_passed"] is False
-    assert code == 1
-    assert replay["acceptance"] == {
-        "mode": "news-content", "passed": False,
-        "goals": {"original-text": False, "news-content": False},
-        "content_source_passed": False,
-    }
-    assert path.read_bytes() == evidence
-    assert (tmp_path / "public-response.bin").read_bytes() == body
-    assert not (output / "public-response.bin").exists()
-    assert not (output / "public-projection.txt").exists()
 
 
 @pytest.mark.parametrize("change", [

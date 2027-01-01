@@ -442,32 +442,6 @@ def test_cli_modes_keep_capture_failures(tmp_path, monkeypatch, mode, failure):
     assert "SYNTHETIC-PRIVATE" not in (output / "result.json").read_text()
 
 
-@pytest.mark.parametrize("mode", ["original-text", "news-content"])
-@pytest.mark.parametrize("projection", [False, True], ids=["exact", "projection"])
-@pytest.mark.parametrize("mutation", ["body", "sdk_frame_sha256", "artifact_sha256", "window"])
-def test_cli_modes_reject_replay_tampering(tmp_path, monkeypatch, mode, projection, mutation):
-    from tradingagents import news_diagnostic as diagnostic
-
-    source = tmp_path / "input"
-    source.mkdir()
-    diagnostic.capture(
-        source, get=synthetic_get(extra={"message": "synthetic metadata"} if projection else None),
-        start="2026-10-05", end="2026-10-12",
-    )
-    if mutation == "body":
-        with (source / ("public-projection.txt" if projection else "public-response.txt")).open("a") as handle:
-            handle.write(" ")
-    else:
-        path = source / "capture.json"
-        receipt = json.loads(path.read_text())
-        receipt[mutation] = {} if mutation == "window" else "0" * 64
-        path.write_text(json.dumps(receipt))
-    code, result = _news_cli(monkeypatch, tmp_path / "output", replay=source, mode=mode)
-    assert code == 1
-    assert result["acceptance"]["goals"] == {"original-text": False, "news-content": False}
-    assert result["checks"]["replay"]["status"] == "failed"
-
-
 def test_cli_invalid_acceptance_mode_fails_before_output_or_transport(tmp_path, monkeypatch):
     output = tmp_path / "output"
     with pytest.raises(SystemExit) as exc:
