@@ -2,7 +2,6 @@ import hashlib
 import inspect
 import json
 import sys
-from pathlib import Path
 from types import FunctionType, SimpleNamespace
 
 import pytest
@@ -363,88 +362,3 @@ def _news_cli(monkeypatch, output, *, replay=None, mode=None):
         patch.setattr(sys, "argv", args)
         code = cli.main()
     return code, json.loads((output / "result.json").read_text(encoding="utf-8"))
-
-
-@pytest.mark.parametrize("mode", [None, "original-text", "news-content"], ids=["legacy", "original", "content"])
-@pytest.mark.parametrize("projection", [False, True], ids=["exact", "projection"])
-@pytest.mark.parametrize("phase", ["capture", "replay"])
-def test_cli_acceptance_modes(tmp_path, monkeypatch, mode, projection, phase):
-    from curl_cffi import requests
-
-    from tradingagents import news_diagnostic as diagnostic
-
-    get = synthetic_get(extra={"message": "synthetic metadata"} if projection else None)
-    monkeypatch.setattr(requests, "get", get)
-    source = None
-    if phase == "replay":
-        source = tmp_path / "input"
-        source.mkdir()
-        diagnostic.capture(source, get=get, start="2026-10-05", end="2026-10-12")
-        before = (source / "capture.json").read_bytes()  # legacy receipt has no mode fields
-    code, result = _news_cli(monkeypatch, tmp_path / "output", replay=source, mode=mode)
-    expected = not projection or mode == "news-content"
-    assert code == (0 if expected else 1)
-    assert result["acceptance"] == {
-        "mode": mode or "original-text", "passed": expected,
-        "goals": {"original-text": not projection, "news-content": True},
-        "content_source_passed": True,
-    }
-    reservation = json.loads((tmp_path / "output/reservation.json").read_text())
-    assert reservation["acceptance_mode"] == (mode or "original-text")
-    assert result["capture_passed" if phase == "capture" else "acceptance_passed"] is not projection
-    if projection and phase == "capture":
-        assert not result["body_saved"]
-        assert result["checks"]["retention"]["reason"] == "unknown_envelope_fields"
-    if phase == "replay":
-        assert result["same_sdk_frame"] and result["same_artifact"]
-        assert (source / "capture.json").read_bytes() == before
-
-
-@pytest.mark.parametrize("mode", ["original-text", "news-content"])
-@pytest.mark.parametrize("failure", [
-    "transport", "http", "sdk-empty", "no-data", "sensitive", "body-write", "projection-write", "receipt-write",
-])
-def test_cli_modes_keep_capture_failures(tmp_path, monkeypatch, mode, failure):
-    from curl_cffi import requests
-
-    def unavailable(*a, **k):
-        raise TimeoutError("SYNTHETIC-PRIVATE")
-
-    get = synthetic_get()
-    if failure == "transport":
-        get = unavailable
-    elif failure == "http":
-        def get(*a, **k):
-            return SimpleNamespace(status_code=500)
-    elif failure in {"sdk-empty", "no-data"}:
-        get = synthetic_get(dates=[] if failure == "sdk-empty" else ["2026-09-01"])
-    elif failure == "sensitive":
-        get = synthetic_get(mutate=lambda v: v["result"]["cmsArticleWebOld"][0].update(content="token=SYNTHETIC-PRIVATE"))
-    elif failure in {"projection-write", "receipt-write"}:
-        get = synthetic_get(extra={"message": "synthetic metadata"})
-    monkeypatch.setattr(requests, "get", get)
-    output = tmp_path / "output"
-    denied = {"body-write": "public-response.txt", "projection-write": "public-projection.txt", "receipt-write": "capture.json"}.get(failure)
-    if denied:
-        original_open = Path.open
-
-        def fail_write(path, mode="r", *args, **kwargs):
-            if path == output / denied and mode == "x":
-                raise PermissionError("SYNTHETIC-PRIVATE")
-            return original_open(path, mode, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "open", fail_write)
-    code, result = _news_cli(monkeypatch, output, mode=mode)
-    assert code == 1
-    assert not result["acceptance"]["passed"]
-    assert result["acceptance"]["goals"] == {"original-text": False, "news-content": False}
-    assert any(check["status"] == "failed" for check in result["checks"].values())
-    assert "SYNTHETIC-PRIVATE" not in (output / "result.json").read_text()
-
-
-def test_cli_invalid_acceptance_mode_fails_before_output_or_transport(tmp_path, monkeypatch):
-    output = tmp_path / "output"
-    with pytest.raises(SystemExit) as exc:
-        _news_cli(monkeypatch, output, mode="all-success")
-    assert exc.value.code == 2
-    assert not output.exists()

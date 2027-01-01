@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 from unittest.mock import Mock, PropertyMock
 
 import pytest
@@ -20,26 +21,32 @@ CALLBACK = "jQuery35101792940631092459_1764599530165"
 PRIVATE = "SYNTHETIC-SECRET"
 
 
-def article_body(date="2026-10-10 12:00:00"):
+def article_body(date="2026-10-10 12:00:00", *, content="Content\u3000fixture", metadata=None):
     row = {
         "date": date,
         "mediaName": "Synthetic public fixture",
         "code": "202610101234",
         "title": "600895 <em>Title</em>",
-        "content": "Content\u3000fixture",
+        "content": content,
         "image": "",
     }
-    payload = {"result": {"cmsArticleWebOld": [row]}}
+    payload = {"result": {"cmsArticleWebOld": [row]}, **(metadata or {})}
     return f"{CALLBACK}({json.dumps(payload, ensure_ascii=False)})".encode()
 
 
 @pytest.fixture
-def capture(tmp_path, monkeypatch):
-    """Supply just one response. Check the actual call even if the route catches exceptions."""
+def guarded_transport(monkeypatch):
     forbidden = Mock(side_effect=pytest.fail.Exception("unexpected transport"))
     monkeypatch.setattr(requests.sessions.Session, "request", forbidden)
     monkeypatch.setattr(curl_requests, "get", forbidden)
     monkeypatch.setattr(diagnostic.akshare_data.ak, "stock_news_em", forbidden)
+    yield
+    forbidden.assert_not_called()
+
+
+@pytest.fixture
+def supplied_get(guarded_transport):
+    """Supply just one response. Check the actual call even if the route catches exceptions."""
     get = Mock()
     close = Mock()
 
@@ -54,7 +61,20 @@ def capture(tmp_path, monkeypatch):
             if read_error:
                 type(response).content = PropertyMock(side_effect=UnicodeError(PRIVATE))
             get.return_value = response
+        return get
 
+    yield run
+    get.assert_called_once()
+    if get.side_effect is None:
+        close.assert_called_once_with()
+    else:
+        close.assert_not_called()
+
+
+@pytest.fixture
+def capture(tmp_path, supplied_get):
+    def run(body=b"", **response_options):
+        get = supplied_get(body, **response_options)
         result = diagnostic.capture(tmp_path, get=get, **SCOPE)
         get.assert_called_once()
         args, options = get.call_args
@@ -86,13 +106,7 @@ def capture(tmp_path, monkeypatch):
             assert "saved_body_sha256" not in result
         return result
 
-    yield run
-    forbidden.assert_not_called()
-    get.assert_called_once()
-    if get.side_effect is None:
-        close.assert_called_once_with()
-    else:
-        close.assert_not_called()
+    return run
 
 
 def assert_rejected(result, stage, *, saved=False):
@@ -207,3 +221,208 @@ def test_capture_replays_exact_bytes_through_production_path(tmp_path, capture):
         assert len(result[key]) == 64
         assert replay[key] == result[key]
     assert (tmp_path / "public-response.bin").read_bytes() == body
+
+
+@pytest.fixture
+def cli_capture(tmp_path, monkeypatch, supplied_get, capsys):
+    from tests.test_news_diagnostic import _news_cli
+
+    def run(mode, body, **options):
+        root = tmp_path / "capture"
+        get = supplied_get(body, **options)
+        with monkeypatch.context() as patch:
+            patch.setattr(curl_requests, "get", get)
+            code, result = _news_cli(monkeypatch, root, mode=mode)
+        get.assert_called_once()
+        assert get.call_args.kwargs["allow_redirects"] is False
+        assert get.call_args.kwargs["timeout"] == 15
+        assert result["request_count"] == 1
+        assert result["contract"] == "news-production-diagnostic-v4"
+        assert result["mode"] == "capture"
+        assert result["qualification_authority"] is False
+        assert result["projection_saved"] is False
+        assert not (root / "public-projection.txt").exists()
+        assert not (root / "public-response.txt").exists()
+        assert_cli_budget(root, mode, live=True)
+        streams = capsys.readouterr()
+        assert PRIVATE not in streams.out + streams.err
+        assert PRIVATE not in (root / "result.json").read_text(encoding="utf-8")
+        if result["checks"]["receipt"]["status"] == "passed":
+            receipt = (root / "capture.json").read_bytes()
+            assert PRIVATE.encode() not in receipt
+            assert json.loads(receipt) == {
+                k: v for k, v in result.items() if k not in {"guard_counts", "blocked_network", "acceptance"}
+            }
+        else:
+            assert not (root / "capture.json").exists()
+        saved = root / "public-response.bin"
+        if result["body_saved"]:
+            assert saved.read_bytes() == body
+            assert result["saved_body_sha256"] == result["response_sha256"] == hashlib.sha256(body).hexdigest()
+        else:
+            assert not saved.exists()
+            assert "saved_body_sha256" not in result
+        return code, result
+
+    return run
+
+
+def assert_cli_budget(root, mode, *, live):
+    reservation = json.loads((root / "reservation.json").read_bytes())
+    assert reservation["acceptance_mode"] == (mode or "original-text")
+    assert reservation["live"] is live
+    assert reservation["physical_request_limit"] == int(live)
+    assert reservation["redirects"] == reservation["retries"] == 0
+    assert reservation["ticker"] == SCOPE["ticker"]
+    assert reservation["transport"] == SCOPE["transport"]
+    assert reservation["window"] == {"start": SCOPE["start"], "end": SCOPE["end"]}
+
+
+@pytest.mark.parametrize("mode", [None, "original-text", "news-content"])
+def test_cli_acceptance_modes(tmp_path, monkeypatch, cli_capture, mode):
+    from tests.test_news_diagnostic import _news_cli
+    from tests.test_news_diagnostic_scoped_capture import _assert_offline_recomputation
+
+    body = article_body()
+    code, captured = cli_capture(mode, body)
+    expected = {
+        "mode": mode or "original-text", "passed": True,
+        "goals": {"original-text": True, "news-content": True},
+        "content_source_passed": True,
+    }
+    assert code == 0
+    assert captured["capture_passed"] is captured["body_saved"] is True
+    assert captured["acceptance"] == expected
+    source = tmp_path / "capture"
+    receipt = (source / "capture.json").read_bytes()
+    output = tmp_path / "replay"
+    code, replay = _news_cli(monkeypatch, output, replay=source, mode=mode)
+    assert_cli_budget(output, mode, live=False)
+    assert code == 0
+    assert replay["contract"] == "news-production-diagnostic-v4"
+    assert replay["mode"] == "replay"
+    assert replay["acceptance"] == expected
+    assert replay["acceptance_passed"] is replay["source_capture_passed"] is True
+    assert replay["qualification_authority"] is False
+    assert replay["projection_replay_passed"] is False
+    assert replay["replay_kind"] == "exact_bytes"
+    assert replay["checks"]["replay"]["reason"] == "production_replayed"
+    _assert_offline_recomputation(replay, captured, body)
+    assert (source / "capture.json").read_bytes() == receipt
+    assert (source / "public-response.bin").read_bytes() == body
+    assert (output / "public-response.bin").read_bytes() == body
+    assert not (output / "public-projection.txt").exists()
+
+
+def assert_cli_failure(code, result, mode):
+    assert code == 1
+    assert result["capture_passed"] is False
+    assert result["acceptance"] == {
+        "mode": mode or "original-text", "passed": False,
+        "goals": {"original-text": False, "news-content": False},
+        "content_source_passed": False,
+    }
+
+
+@pytest.mark.parametrize("mode", [None, "original-text", "news-content"])
+def test_cli_rejects_discarded_metadata_and_projection_replay(tmp_path, monkeypatch, cli_capture, capsys, mode):
+    from tests.test_news_diagnostic import _news_cli
+
+    # v4 rejects the envelope before any legacy projection write.
+    original_open = Path.open
+
+    def reject_projection(path, *args, **kwargs):
+        if path == tmp_path / "capture" / "public-projection.txt":
+            pytest.fail("unexpected projection access")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", reject_projection)
+    body = article_body(metadata={"message": PRIVATE})
+    code, result = cli_capture(mode, body)
+    assert_cli_failure(code, result, mode)
+    assert_rejected(result, "retention")
+    assert result["checks"]["receipt"]["status"] == "passed"
+    assert result["checks"]["retention"]["status"] == "failed"
+    assert result["checks"]["retention"]["reason"] == "unknown_envelope_fields"
+
+    # Even a receipt claiming a saved projection cannot replace the original bytes.
+    source = tmp_path / "legacy"
+    source.mkdir()
+    original = json.loads((tmp_path / "capture/capture.json").read_bytes())
+    receipt = json.dumps(original | {"projection_saved": True}).encode()
+    (source / "capture.json").write_bytes(receipt)
+    projection = article_body()
+    (source / "public-projection.txt").write_bytes(projection)
+    forbidden = Mock(side_effect=pytest.fail.Exception("unexpected replay"))
+    monkeypatch.setattr(diagnostic, "_replay", forbidden)
+    output = tmp_path / "replay"
+    with pytest.raises(SystemExit) as exc:
+        _news_cli(monkeypatch, output, replay=source, mode=mode)
+    assert exc.value.code == 2
+    assert "capture has no retained original response bytes" in capsys.readouterr().err
+    forbidden.assert_not_called()
+    assert not output.exists() or not any(output.iterdir())
+    assert (source / "capture.json").read_bytes() == receipt
+    assert (source / "public-projection.txt").read_bytes() == projection
+    assert not (source / "public-response.bin").exists()
+
+
+@pytest.mark.parametrize("mode", ["original-text", "news-content"])
+@pytest.mark.parametrize("failure,check,reason", [
+    ("transport", "network", "transport_exception"),
+    ("http", "http", "http_failure_or_redirect"),
+    ("empty", "parser", "no_usable_articles"),
+    ("outside", "parser", "no_usable_articles"),
+    ("sensitive", "retention", "sensitive_article_text"),
+    ("body-write", "retention", "body_write_failed"),
+    ("receipt-write", "receipt", "capture_receipt_write_failed"),
+])
+def test_cli_modes_keep_capture_failures(tmp_path, monkeypatch, cli_capture, mode, failure, check, reason):
+    body = article_body()
+    if failure == "empty":
+        body = CALLBACK.encode() + b'({"result":{"cmsArticleWebOld":[]}})'
+    elif failure == "outside":
+        body = article_body("2026-09-01 12:00:00")
+    elif failure == "sensitive":
+        body = article_body(content=f"token={PRIVATE}")
+    elif failure in {"body-write", "receipt-write"}:
+        name, access = ("public-response.bin", "xb") if failure == "body-write" else ("capture.json", "x")
+        original_open = Path.open
+
+        def fail_write(path, mode="r", *args, **kwargs):
+            if path == tmp_path / "capture" / name and mode == access:
+                raise PermissionError(PRIVATE)
+            return original_open(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", fail_write)
+    code, result = cli_capture(mode, body, timeout=failure == "transport", status=500 if failure == "http" else 200)
+    assert_cli_failure(code, result, mode)
+    assert result["checks"][check]["status"] == "failed"
+    assert result["checks"][check]["reason"] == reason
+    assert result["checks"]["receipt"]["status"] == ("failed" if failure == "receipt-write" else "passed")
+    if failure in {"body-write", "receipt-write"}:
+        assert result["checks"][check]["exception_type"] == "PermissionError"
+    if failure == "receipt-write":
+        assert result["body_saved"] is True
+        assert result["checks"]["production"]["reason"] == "artifact_available"
+    elif check == "parser":
+        assert_rejected(result, "response_parse", saved=True)
+        count = int(failure == "outside")
+        assert result["raw_count"] == result["selection"]["excluded_counts"]["outside_window"] == count
+        assert result["selection"]["accepted_count"] == 0
+    else:
+        assert_rejected(result, "retention" if check == "retention" else failure)
+
+
+def test_cli_invalid_acceptance_mode_fails_before_output_or_transport(tmp_path, monkeypatch, guarded_transport, capsys):
+    from tests.test_news_diagnostic import _news_cli
+
+    forbidden = Mock(side_effect=pytest.fail.Exception("unexpected capture"))
+    monkeypatch.setattr(diagnostic, "capture", forbidden)
+    output = tmp_path / "output"
+    with pytest.raises(SystemExit) as exc:
+        _news_cli(monkeypatch, output, mode="all-success")
+    assert exc.value.code == 2
+    assert "--acceptance-mode" in capsys.readouterr().err
+    forbidden.assert_not_called()
+    assert not output.exists()
