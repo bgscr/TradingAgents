@@ -77,6 +77,19 @@ retained with visible degradation, stale or missing announcement intervals, and
 fixed failure codes. Cache reuse does not relabel an old observation as freshly
 retrieved. Historical response observations remain in the cache after refresh.
 
+Validated financial tool failures appear in Acquisition Outcomes even when
+uncited. Repeated messages for the same outcome count once. A failure cannot
+support a financial claim. `empty_frame` means no usable period was selected.
+It establishes neither a zero balance nor the absence of a filing. `disconnect`
+does not identify which party caused the interruption.
+
+The explicit HTTPS client checks decoded cells before DataFrame conversion.
+It rejects nonfinite numbers and nested values without retrying. Optional
+`adapter_metadata.response_values` records type counts, capped at 65535,
+with separate counts for `cost_fin_assets` and `fair_value_fin_assets`.
+These counts do not establish financial completeness. Older cached responses
+without this field provide no evidence of pre-conversion types.
+
 CURRENT output supports provider-declared industrial/non-bank and bank schemas.
 Unknown, insurance, securities and other unsupported company types are unavailable
 with `current_financial_unsupported_company_type` when no supported period remains;
