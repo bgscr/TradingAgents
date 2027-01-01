@@ -54,4 +54,6 @@ Findings are `Critical`, `Important` or `Minor`, with file/evidence references. 
 
 ## Verification
 
+Distinguish development merges from qualification of a frozen installation or release. Apply [ADR 0040](docs/adr/0040-separate-development-and-release-qualification.md), including its requirement for active runtime evidence to remain valid.
+
 Choose checks that exercise the changed behavior within the authorized environment. A documentation/configuration edit normally needs parsing, links and scope checks. Broad code changes warrant targeted tests followed by `rtk pytest -q` and `rtk ruff check .` only where the task's execution and isolation contracts allow them. Do not assume repository tests have no production/native access. After relevant checks pass, repeat or broaden only for new changes, failures or unresolved concerns. Preserve the distinction between test setup, executed results, reproduced mechanisms, historical causation and qualification authority.
