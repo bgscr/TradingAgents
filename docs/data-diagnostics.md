@@ -78,14 +78,16 @@ symbol. It requests page 1 with 10 results and a 15-second timeout, with zero
 redirects or retries. The retained response is limited to 1 MiB. Article pages
 are outside this diagnostic's request scope.
 
-Independent `checks` record network, HTTP, decoding/size, retention, SDK,
-production window/admission, capture-receipt writing and replay status. Each failed
-check keeps its safe reason and exception type, without exception messages or
-response excerpts. `stage` identifies the first failed check even when production
-returns an available artifact. `capture_passed` requires production, body retention
-and receipt writing; it does not imply replay acceptance. `acceptance_passed` is
-false until a successful offline replay of a passed exact-text capture. These
-original-text fields retain their meanings in both acceptance modes.
+For `news-production-diagnostic-v4`, `physical_request_limit` is 1 for capture
+and 0 for replay. Replay supplies the retained bytes as a local HTTP 200 fixture.
+Its `network` check can pass with `offline_fixture` and `request_count=1`
+because the counter includes the call to the supplied transport.
+
+The shared `checks` are `network`, `http`, `decode`, `retention`, `parser`,
+`adapter` and `production`. Capture adds `receipt` for writing `capture.json`
+and marks `replay` as `not_requested`. Offline replay checks `replay` separately.
+`stage` reports the first failed check in check order. Failures use safe reasons
+and optional exception types. Capture alone leaves `acceptance_passed=false`.
 Import/dependency or guard failure remains a setup failure and can stop
 before a normal receipt. HTTP 200 alone never means recovery.
 
@@ -94,113 +96,83 @@ The CLI records `acceptance.mode`, `acceptance.passed` and both independent
 `acceptance_mode`. Exit 0 means the selected goal passed for this invocation's
 capture/replay phase; exit 1 means it failed. Invalid arguments exit 2. Failure
 reasons and original-text flags are never rewritten to match the selected goal.
-`acceptance.content_source_passed` separately reports whether the source's network,
-HTTP, decode, SDK, production, receipt and selected-representation retention stages
-all passed. The content goal requires this for both capture and replay; a failed or
-missing source stage cannot be rescued by matching output hashes. For projection
-replay, the selected source retention stage is `projection`, not failed exact-text
-`retention`. The original-text mode keeps its legacy contract.
+`acceptance.content_source_passed` checks the source capture in either mode.
+It requires v4, a supported ticker and direct transport, `body_saved=true`,
+all seven shared checks and `receipt` passed, `mode=capture`, `capture_passed=true`,
+`projection_saved=false` and `qualification_authority=false`. The response,
+request, artifact and adapter frame digests must each be 64 lowercase hex
+digits, with `saved_body_sha256` equal to `response_sha256`. On replay this
+source check also requires `replay_kind=exact_bytes`.
 
 | Mode | Capture phase | Offline replay phase |
 | --- | --- | --- |
-| `original-text` | Existing `capture_passed`: exact text, production and receipt saved | Existing `acceptance_passed`: successful exact-text capture and replay |
-| `news-content` | Validated exact text or projection, SDK/production/receipt success and full SDK frame fingerprint | Successful exact-text or projection replay with matching full SDK frame and production artifact |
+| `original-text` | `capture_passed` (v4 scope, saved bytes, seven shared checks and receipt passed) | `acceptance_passed` (exact-byte replay checks below) |
+| `news-content` | Capture goal above plus `content_source_passed` | Replay goal above plus `content_source_passed` and `same_adapter_frame_sha256=true` |
 
-A capture success does not claim that offline replay has happened. A projection
-can pass the content goal while `body_saved=false`, exact retention failed and
-`acceptance_passed=false`; inspect the selected goal and each stage separately.
-Missing frame evidence fails the new content goal. Old exact-text receipts without
-that optional historical fingerprint keep their original-text behavior. Existing
-receipts are read without requiring new mode fields and are never edited in place.
+After HTTP 200, `public_news_payload` checks the bounded JSONP response.
+Duplicate JSON keys and nonfinite numbers fail decode. Before production
+parsing, capture writes validated `response.content` bytes unchanged to
+`public-response.bin`. These bytes may already be decompressed. There is no
+wire capture or text re-encoding. A failed write fails retention.
 
-Only a recognized public envelope containing `result.cmsArticleWebOld` and at most
-ten rows of public `date/mediaName/code/title/content/image` string fields is saved
-as exact UTF-8 SDK-decoded text (`image` is optional). The SDK itself reads that
-article list, selects/renames columns and derives links from `code`; it does not
-enforce the helper's closed field sets. The helper now also permits integer
-`code/hits/total/count` metadata from 0 through 2^53 at the top and result levels,
-and an optional top-level `success: true`. These are bounded supported variations,
-not a reconstruction of any lost live response. String metadata, unknown fields,
-duplicate JSON keys, recognizable credential markers in article text and unexpected
-bodies are rejected for exact retention. No arbitrary response, header, exception
-text, or transformed body is written as the original. Text screening is conservative and does
-not establish that every possible secret embedded in public fields is detectable.
-Empty recognized arrays are retained even if the SDK subsequently fails. Existing
-files are never overwritten; a failed/partial write is not a retained replay body.
+Retention allows two closed shapes for `result.cmsArticleWebOld`.
 
-When exact validation rejects a parsed article list, the helper can separately
-save `public-projection.txt`: newly serialized JSONP containing only
-`result.cmsArticleWebOld`. Its field policy is derived from all parser/output
-operations in the pinned SDK, not a gradually expanded exact-body whitelist:
+- The basic shape allows up to ten rows with string `date`, `mediaName`, `code`,
+  `title`, `content` and optional `image`. Root and result may include integer
+  `code/hits/total/count` from 0 through 2^53. Root may include `success: true`.
+- The locally observed shape must pass the complete `observed_public_news_envelope`
+  check, including a matching callback, exact metadata and one to ten rows
+  with empty `image` and an allowed URL matching each article ID.
 
-| Input field | SDK use | Projection |
-| --- | --- | --- |
-| `date`, `mediaName` | Renamed and selected | Retain required safe strings |
-| `title`, `content` | Renamed, selected and text-cleaned | Retain required safe strings |
-| `code` | Builds the output news URL, then discarded | Retain required safe string |
-| `url` | Overwritten from `code` before selection | Omit original value |
-| `关键词` | Overwritten with the symbol before selection | Omit original value |
-| `image` | Renamed to an unselected intermediate column | Omit original value |
-| Other row columns | Can collide with renamed output columns | Reject |
-| Other top/result metadata | Not read by this SDK | Omit, without endorsing original status |
+Unknown envelope, result or row fields and sensitive text flagged by the policy
+fail retention. Screening cannot guarantee detection of every secret. Decode
+or retention failure stops the response before production parsing. The transport
+parser's in-memory handling of extensions cannot rescue rejected bytes. Retention
+alone does not establish business status or usable articles. For example, the
+basic shape can retain an empty list.
 
-The SDK builds a DataFrame from row dictionaries and selects six output names;
-there is no fixed input column-count/order requirement. Unknown columns are not
-generally safe to drop: for example, an incoming `新闻标题` can duplicate a renamed
-column. Only `url/image/关键词` are removed, then the existing field, string,
-sensitive-text and count validator checks the remaining five-field core. Original
-values of these three omitted fields, including suspicious URLs or nested values,
-are never serialized. Sensitive or malformed retained fields still reject the
-projection. Exact-body validation is unchanged and never admits new URL values.
+There is no `public-projection.txt` fallback. Both `projection_saved` and
+`projection_replay_passed` stay false. Old contracts and projection-only
+captures cannot be replayed by this CLI.
 
-The fallback is pinned to the reviewed SDK function SHA256. It does not depend on
-guessing envelope field names or allowing their values. Rejected metadata or status
-flags remain failed exact-retention evidence; projected replay only compares SDK
-output after original SDK/production success. Changed SDK code, duplicate/invalid
-JSON, invalid core rows, other unknown columns or an expanded projection over 1 MiB
-cannot produce a usable projection. `projection_saved` and its distinct digest
-never imply `body_saved`, `capture_passed` or exact acceptance.
+When the diagnostic inspects a bounded byte response, `structure` summarizes
+known labels, JSON types, counts, sizes and hashes/lengths of unknown names.
+It omits unknown literal names and field values, limits each object to 32
+fields and the list to ten row shapes, and marks truncation. Arbitrary nested
+metadata is not traversed. Earlier receipts without this summary cannot
+be retroactively supplemented.
 
-New receipts also retain a bounded `structure` summary: known diagnostic labels,
-JSON types, field counts, sizes and hashes/lengths of unknown names. No unknown
-literal names or field values are copied. At most 32 fields per known object and
-ten article-row shapes are shown; truncation is explicit, and arbitrary nested
-metadata is not traversed. JSONP prefix/suffix checks are booleans only. The existing
-older failed live receipts predate this summary and cannot be retroactively supplemented.
+`callback_matches` and `raw_count` describe the decoded response when available.
+`selection` records the accepted count and exclusions (`malformed`, `undated`,
+`outside_window`, `wrong_stock`) when observed. The parser uses inclusive
+Shanghai dates and checks the symbol or supplied alias in the title or content.
+One search page leaves coverage unknown. Neither goal verifies article bodies,
+authenticity or historical availability.
 
-`articles.raw`, `articles.sdk` and `articles.filtered` record observed counts,
-invalid-date counts and valid timestamp minima/maxima. Raw observations come from
-the JSON article list even when metadata is rejected. SDK observations come from
-the real returned DataFrame; filtered observations wrap the actual production
-date filter, including its inclusive end day. Dates use production pandas coercion;
-unknown observations remain null and empty observed sets have count zero. Requested
-page size is never used as an observed count. Summary failure does not change the
-production result.
+`--replay` reads only `capture.json` and `public-response.bin` from the source.
+The CLI requires v4, matching ticker, transport and window, and `body_saved=true`.
+The body SHA-256 must match both `saved_body_sha256` and `response_sha256`.
+Replay rechecks the source's seven shared checks and `receipt` alongside
+`capture_passed=true`. All seven shared checks must also pass offline. Replay
+requires nonempty matches for `ticker`, `transport`, `window` and the following
+bindings.
 
-Public content remains local. Content bytes are curl-decoded/decompressed bytes,
-not compressed wire bytes. Replay checks the retained text digest, reruns the SDK
-and production route with offline transport, and compares SDK, request, window and
-artifact fingerprints. A new full SDK DataFrame fingerprint additionally covers
-all rows, index/column order and dtypes, including out-of-window data. A projection
-replay must match that fingerprint as well as the SDK, request, window and rendered
-artifact, and requires successful original SDK/production observations. Only then
-is `projection_replay_passed` true. This is equivalence of the tested parsed output,
-not original-text preservation or proof about ignored envelope semantics. Projection
-replay always leaves `acceptance_passed` false. With `--acceptance-mode news-content`,
-successful projection replay exits 0; `original-text` still exits 1. Inspect
-`replay_kind`, `projection_replay_passed` and `acceptance` for the separate outcomes. Missing full-frame
-evidence, changed code, or changed rows cannot be rescued by a matching final article.
+- `source_bindings` hashes the files for `tool`, `cli`, `adapter`, `parser`,
+  `route`, `acquisition` and `diagnostics` with SHA-256. A CLI change alone
+  can invalidate replay of an earlier v4 capture.
+- `request_fingerprint` covers URL, parameters, headers, redirect flag and timeout.
+- `adapter_frame_sha256` covers the adapter's selected rows (split JSON with
+  index, columns and data, plus dtypes). `artifact_sha256` covers the UTF-8
+  bytes of the production artifact's `raw_text`.
 
-`--replay` selects only the fixed exact-body or projection filename declared in an
-approved capture receipt. No supplier request is needed. A future separately
-authorized single capture can thus retain safe structure and a validated projection
-before original production parsing, then compare it in the offline guarded worker.
-Unexpected article structure may still prevent projection; retain that precise
-reason and summary rather than guessing fields through repeated live requests.
+The body digests cover the whole response. If both are recomputed after a
+change to an excluded row, the selected frame and artifact can still match.
+Replay has no independent full-page frame check and runs no SDK parser.
+It does not prove an identical environment or qualify native isolation.
 
-Missing bindings or a failed source capture cannot pass exact acceptance. These
-checks do not prove an identical environment or qualify native
-isolation. Two earlier distinct live captures on 2026-10-15 each returned 4,881 bytes. The
+### Historical captures before v4
+
+Two earlier distinct live captures on 2026-10-15 each returned 4,881 bytes. The
 earlier receipt lacks article counts and date ranges. The later separately
 authorized receipt records raw/SDK counts of 10, dates from 2026-08-20 09:29:18 to
 2026-10-14 17:47:00, and one filtered row dated 2026-10-14 17:47:00 for the October
@@ -211,11 +183,11 @@ not recorded. Both original bodies are absent. Neither capture nor the older
 returned 4,881 bytes but retained a complete safe shape: ten rows each had the six
 original known fields plus a name hash matching the SDK's `url` literal. The v3
 projection rejected that extra column. Its body and projection were not saved,
-so the new field policy cannot retroactively replay or pass that attempt either.
+so later field policies cannot retroactively replay or pass that attempt either.
 Structural synthetic fixtures use invented contents, not reconstructed live text.
 Old failed evidence is never overwritten, and this repair grants no further GETs.
 
-Example replay of an already approved capture:
+### Example replay of an already approved v4 capture
 
 ```powershell
 & '.\.venv\Scripts\python.exe' -I -S -B scripts/diagnose_public_news.py --replay '<reviewed-capture-directory>' --ticker 600895.SH --transport direct --output '<new-output-directory>' --start 2026-10-05 --end 2026-10-12 --acceptance-mode news-content
