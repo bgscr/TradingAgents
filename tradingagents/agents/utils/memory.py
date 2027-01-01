@@ -1,16 +1,20 @@
-"""Markdown decision log for TradingAgents."""
+"""TradingAgents decision memory, with an opt-in local decision archive."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
 import stat
 import tempfile
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import date
+from hashlib import sha256
 from pathlib import Path
+from secrets import token_hex
 from typing import Any
 
 from tradingagents.agents.utils.rating import RATINGS_5_TIER
@@ -18,7 +22,7 @@ from tradingagents.dataflows.utils import safe_ticker_component
 
 
 class MemoryFormatError(ValueError):
-    """The legacy Markdown log cannot represent this entry safely."""
+    """The selected memory format cannot represent or accept this input."""
 
 
 class TradingMemoryLog:
@@ -27,9 +31,24 @@ class TradingMemoryLog:
     Every writer must use this protocol. Network filesystems and older writers
     are not supported. The Markdown format still identifies pending decisions
     by date and ticker, not by a unique generation.
+
+    Only create_archive opts into manual archival. The ordinary constructor
+    always retains Markdown or disabled behavior, including for graph callers.
     """
 
     _LOCK_TIMEOUT_SECONDS = 10.0
+    _archive = False
+    _NO_ENTRY_ID = object()
+    _UNCONFIRMED = object()
+    _ARCHIVE_FORMAT = "archive-v1"
+    _ARCHIVE_FIELDS = frozenset({
+        "entry_id", "decision_audit_sha256", "date", "ticker", "rating", "decision",
+        "pending", "raw", "alpha", "holding", "reflection",
+    })
+    _UPDATE_FIELDS = frozenset({
+        "trade_date", "ticker", "raw_return", "alpha_return", "holding_days",
+        "reflection",
+    })
     # Legacy Markdown framing. Keep the exact bytes of untouched entries.
     _END_MARKER = "<!-- ENTRY_END -->"
     _SEPARATOR = f"\n\n{_END_MARKER}\n\n"
@@ -55,6 +74,34 @@ class TradingMemoryLog:
         # Optional cap on resolved entries. None disables rotation.
         self._max_entries = cfg.get("memory_log_max_entries")
 
+    @classmethod
+    def create_archive(
+        cls, config: Mapping[str, Any], *, archive_format: str, path: str | Path
+    ) -> TradingMemoryLog:
+        """Create a manual, single-instance archive without changing graph configuration.
+
+        Keep memory_log_path enabled and pass archive_format="archive-v1" and
+        a fresh absolute path in an existing directory. Use store_trading_decision
+        with an audited state, load_entries for inspection and entry_id for updates.
+        Archives never supply automatic reflection candidates or prompt context.
+        After restart or an unconfirmed publication, inspect bytes separately
+        with decode_archive_v1. No writer takeover is supported.
+        """
+        if type(archive_format) is not str or archive_format != cls._ARCHIVE_FORMAT:
+            raise MemoryFormatError("unknown memory archive format")
+        if not isinstance(config, Mapping):
+            raise MemoryFormatError("memory archive requires an enabled configuration")
+        log = cls()
+        log._max_entries = config.get("memory_log_max_entries")
+        target = log._archive_target(config.get("memory_log_path"), path)
+        log._log_path = target
+        log._lock_path = target.with_name(f"{target.name}.lock.sqlite3")
+        log._archive = True
+        log._archive_owner = weakref.ref(log), os.getpid()
+        log._archive_receipt = None
+        log._issued_ids: set[str] = set()
+        return log
+
     # --- Write path (Phase A) ---
 
     def store_decision(
@@ -75,8 +122,8 @@ class TradingMemoryLog:
         ticker: str,
         trade_date: str,
         final_state: Mapping[str, Any],
-    ) -> None:
-        """Append a pending entry only from an audited terminal publication."""
+    ) -> str | None:
+        """Append an audited decision. Only archive-v1 returns a record ID."""
         from tradingagents.agents.managers.direction_selector import (
             render_trading_decision,
         )
@@ -85,12 +132,18 @@ class TradingMemoryLog:
         )
 
         validated = authorized_trading_decision_from_state(final_state)
+        if self._archive:
+            return self._append_archive(
+                ticker, trade_date, validated, render_trading_decision(validated),
+                final_state["decision_audit_sha256"],
+            )
         self._store_rendered_decision(
             ticker=ticker,
             trade_date=trade_date,
             final_trade_decision=render_trading_decision(validated),
             rating=validated.rating.value,
         )
+        return None
 
     def _store_rendered_decision(
         self,
@@ -101,6 +154,8 @@ class TradingMemoryLog:
         rating: str,
     ) -> None:
         """Append one deterministic pending decision without model calls."""
+        if self._archive:
+            raise MemoryFormatError("memory archive requires an audited decision")
         if not self._log_path:
             return
 
@@ -126,6 +181,11 @@ class TradingMemoryLog:
 
     def load_entries(self) -> list[dict]:
         """Read complete, recognized blocks only. Legacy framing cannot prove origin."""
+        if self._archive:
+            if self._archive_receipt is None and self._file_info(self._log_path) is None:
+                return []
+            with self._archive_entries(write=False) as entries:
+                return entries
         if not self._log_path or self._file_info(self._log_path) is None:
             return []
         # On Windows an open reader can prevent replacement. Avoid creating
@@ -143,11 +203,15 @@ class TradingMemoryLog:
         return entries
 
     def get_pending_entries(self) -> list[dict]:
-        """Return entries with outcome:pending (for Phase B)."""
+        """Return automatic reflection candidates. Archives are manual only."""
+        if self._archive:
+            return []
         return [e for e in self.load_entries() if e.get("pending")]
 
     def get_past_context(self, ticker: str, n_same: int = 5, n_cross: int = 3) -> str:
         """Return formatted past context string for agent prompt injection."""
+        if self._archive:
+            return ""
         entries = [e for e in self.load_entries() if not e.get("pending")]
         if not entries:
             return ""
@@ -183,22 +247,39 @@ class TradingMemoryLog:
         alpha_return: float,
         holding_days: int,
         reflection: str,
+        *,
+        entry_id: str | object = _NO_ENTRY_ID,
     ) -> None:
-        """Resolve the first pending entry matching (trade_date, ticker)."""
-        self.batch_update_with_outcomes(
-            [{
-                "ticker": ticker,
-                "trade_date": trade_date,
-                "raw_return": raw_return,
-                "alpha_return": alpha_return,
-                "holding_days": holding_days,
-                "reflection": reflection,
-            }]
-        )
+        """In archive-v1 the record ID is mandatory in addition to the key."""
+        if entry_id is not self._NO_ENTRY_ID and not self._archive:
+            raise MemoryFormatError("Markdown memory has no record IDs")
+        outcome = {
+            "ticker": ticker,
+            "trade_date": trade_date,
+            "raw_return": raw_return,
+            "alpha_return": alpha_return,
+            "holding_days": holding_days,
+            "reflection": reflection,
+        }
+        if self._archive:
+            self.batch_update_with_outcomes([{"entry_id": entry_id, "outcome": outcome}])
+        else:
+            self.batch_update_with_outcomes([outcome])
 
     def batch_update_with_outcomes(self, updates: list[dict]) -> None:
-        """Apply prepared outcomes to a fresh snapshot in one short transaction."""
-        if not self._log_path or not updates or not self._log_path.exists():
+        """Apply outcomes atomically. Archive batches wrap each ordinary outcome
+        in {"entry_id": id, "outcome": outcome} so a Markdown writer cannot
+        silently ignore the ID and resolve an unrelated decision by key.
+        """
+        if self._archive:
+            self._resolve_archive(updates)
+            return
+        if not updates:
+            return
+        updates = list(updates)
+        if any(isinstance(item, Mapping) and "entry_id" in item for item in updates):
+            raise MemoryFormatError("cannot apply archive IDs to Markdown memory")
+        if not self._log_path or not self._log_path.exists():
             return
 
         prepared = {}
@@ -244,6 +325,216 @@ class TradingMemoryLog:
             return "".join(self._apply_rotation(blocks))
 
         self._mutate(resolve)
+
+    # --- Explicit archive. No automatic consumers, migration or writer takeover. ---
+
+    def _archive_target(self, legacy, requested) -> Path:
+        from tradingagents.default_config import DEFAULT_CONFIG, _DEFAULT_MEMORY_LOG_PATH
+
+        if (
+            not isinstance(legacy, (str, Path)) or not str(legacy).strip()
+            or not isinstance(requested, (str, Path))
+        ):
+            raise MemoryFormatError("memory archive requires both paths and enabled memory")
+        if self._max_entries is not None and (
+            type(self._max_entries) is not int or self._max_entries < 0
+        ):
+            raise MemoryFormatError("invalid memory archive retention limit")
+        path = Path(requested)
+        if (
+            not path.is_absolute() or ".." in path.parts or not path.name.strip()
+            or not str(requested).endswith(path.name)
+            or path.name.endswith((" ", ".")) or ":" in path.name or "\x00" in str(path)
+        ):
+            raise MemoryFormatError("invalid memory archive path")
+        target = path.parent.resolve(strict=True) / path.name
+
+        def locations(file: Path) -> set[Path]:
+            lock = file.with_name(f"{file.name}.lock.sqlite3")
+            return {file, *(lock.with_name(lock.name + s) for s in ("", "-journal", "-wal", "-shm"))}
+
+        reserved = locations(target)
+        for old in (legacy, DEFAULT_CONFIG.get("memory_log_path"), _DEFAULT_MEMORY_LOG_PATH):
+            if old:
+                path = Path(old).expanduser()
+                source = path.parent.resolve() / path.name
+                resolved = source.resolve()
+                if reserved.intersection(locations(source) | {resolved, *source.parents, *resolved.parents}):
+                    raise MemoryFormatError("memory archive overlaps Markdown storage")
+        if any(self._file_info(item) is not None for item in reserved):
+            raise FileExistsError("memory archive requires an unused path and lock")
+        return target
+
+    @staticmethod
+    def _archive_text(value: str) -> None:
+        # JSON separates fields structurally. Never strip or normalize prose.
+        if type(value) is not str or not value.strip() or re.search(r"[\x00\ud800-\udfff]", value):
+            raise MemoryFormatError("invalid memory archive text")
+
+    @classmethod
+    def _encode_archive(cls, entries: list[dict]) -> bytes:
+        if type(entries) is not list or not entries:
+            raise MemoryFormatError("invalid memory archive entries")
+        ids, audits = set(), set()
+        for entry in entries:
+            if type(entry) is not dict or entry.keys() != cls._ARCHIVE_FIELDS:
+                raise MemoryFormatError("invalid memory archive fields")
+            uid, audit = entry["entry_id"], entry["decision_audit_sha256"]
+            if (
+                type(uid) is not str or not re.fullmatch("[0-9a-f]{32}", uid) or uid in ids
+                or type(audit) is not str or not re.fullmatch("[0-9a-f]{64}", audit)
+                or audit in audits
+            ):
+                raise MemoryFormatError("invalid or duplicate memory archive identity")
+            ids.add(uid)
+            audits.add(audit)
+            cls._validate_key(entry["date"], entry["ticker"])
+            if entry["ticker"] != entry["ticker"].upper():
+                raise MemoryFormatError("noncanonical memory archive ticker")
+            if type(entry["rating"]) is not str or entry["rating"] not in RATINGS_5_TIER:
+                raise MemoryFormatError("invalid memory archive rating")
+            cls._archive_text(entry["decision"])
+            parts = (entry["raw"], entry["alpha"], entry["holding"])
+            if entry["pending"] is True:
+                if parts != (None, None, None) or entry["reflection"] != "":
+                    raise MemoryFormatError("inconsistent pending memory entry")
+            elif entry["pending"] is False:
+                cls._archive_text(entry["reflection"])
+                if not all(type(p) is str for p in parts) or not cls._OUTCOME.fullmatch(" | ".join(parts)):
+                    raise MemoryFormatError("invalid memory archive outcome")
+            else:
+                raise MemoryFormatError("invalid memory archive status")
+        document = {"format": cls._ARCHIVE_FORMAT, "entries": entries}
+        return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+    @classmethod
+    def decode_archive_v1(cls, data: bytes) -> list[dict]:
+        """Inspect untrusted archive bytes without acquiring any writer or model authority."""
+        if type(data) is not bytes:
+            raise MemoryFormatError("expected memory archive bytes")
+        try:
+            document = json.loads(data.decode("ascii"))
+        except (ValueError, RecursionError):
+            raise MemoryFormatError("invalid memory archive encoding") from None
+        # Exact re-encoding also rejects duplicate fields, extra data and other versions.
+        if type(document) is not dict or cls._encode_archive(document.get("entries")) != data:
+            raise MemoryFormatError("unrecognized or noncanonical memory archive")
+        return document["entries"]
+
+    @contextmanager
+    def _archive_entries(self, *, write: bool) -> Iterator[list[dict]]:
+        # Recheck first-use exclusivity inside the shared mutex. A disappearing,
+        # replaced or edited snapshot never authorizes adoption of another file.
+        owner, pid = self._archive_owner
+        if owner() is not self or pid != os.getpid():
+            raise MemoryFormatError("memory archive belongs to another writer")
+
+        def begin_publication() -> None:
+            # The filesystem may commit even if a later operation raises.
+            self._archive_receipt = self._UNCONFIRMED
+
+        def require_confirmed() -> None:
+            if self._archive_receipt is self._UNCONFIRMED:
+                raise MemoryFormatError("unconfirmed memory publication; inspect archive bytes separately")
+
+        receipt = None
+        require_confirmed()
+        with self._locked():
+            require_confirmed()
+            original = self._file_info(self._log_path)
+            if self._archive_receipt is None:
+                if original is not None:
+                    raise FileExistsError("memory archive path became occupied")
+                data, entries = b"", []
+            else:
+                previous, digest = self._archive_receipt
+                if original is None or not os.path.samestat(previous, original):
+                    raise MemoryFormatError("memory archive disappeared or was replaced")
+                data = self._log_path.read_bytes()
+                if sha256(data).digest() != digest:
+                    raise MemoryFormatError("memory archive changed outside this writer")
+                entries = self.decode_archive_v1(data)
+            yield entries
+            if write:
+                updated = self._encode_archive(entries)
+                if updated != data:
+                    self._publish(self._log_path, original, updated, before_commit=begin_publication)
+                    published = self._file_info(self._log_path)
+                    if published is None:
+                        raise OSError("memory archive publication missing")
+                    receipt = published, sha256(updated).digest()
+        # A staging cleanup, identity lookup or lock close failure leaves the
+        # writer unconfirmed. Never infer rollback or retry a publication.
+        if receipt is not None:
+            self._archive_receipt = receipt
+
+    def _append_archive(self, ticker, trade_date, decision, rendered, audit) -> str:
+        from tradingagents.dataflows.crypto_universe import canonical_supported_crypto_symbol
+        from tradingagents.evidence import InstrumentKind
+
+        self._validate_key(trade_date, ticker)
+        instrument = decision.instrument
+        symbol = (
+            canonical_supported_crypto_symbol(ticker)
+            if instrument.instrument_kind is InstrumentKind.CRYPTO else ticker.upper()
+        )
+        if symbol != instrument.symbol or trade_date != decision.as_of_date.isoformat():
+            raise MemoryFormatError("memory key differs from audited decision")
+        publication = {
+            "decision_audit_sha256": audit, "date": trade_date, "ticker": symbol,
+            "rating": decision.rating.value, "decision": rendered,
+        }
+        with self._archive_entries(write=True) as entries:
+            for entry in entries:
+                if entry["decision_audit_sha256"] == audit:
+                    if any(entry[k] != v for k, v in publication.items()):
+                        raise MemoryFormatError("inconsistent memory audit binding")
+                    return entry["entry_id"]
+            uid = token_hex(16)
+            if uid in self._issued_ids:
+                raise MemoryFormatError("reused memory archive ID")
+            self._issued_ids.add(uid)
+            entries.append({
+                **publication, "entry_id": uid, "pending": True,
+                "raw": None, "alpha": None, "holding": None, "reflection": "",
+            })
+            return uid
+
+    def _resolve_archive(self, updates: list[dict]) -> None:
+        if type(updates) is not list:
+            raise MemoryFormatError("expected a memory archive update list")
+        if not updates:
+            return
+        with self._archive_entries(write=True) as entries:
+            pending = {e["entry_id"]: e for e in entries if e["pending"]}
+            for item in updates:
+                if type(item) is not dict or item.keys() != {"entry_id", "outcome"}:
+                    raise MemoryFormatError("memory archive requires an ID-bound outcome")
+                uid, update = item["entry_id"], item["outcome"]
+                if type(update) is not dict or update.keys() != self._UPDATE_FIELDS:
+                    raise MemoryFormatError("invalid memory archive update fields")
+                entry = pending.pop(uid, None) if type(uid) is str else None
+                self._validate_key(update["trade_date"], update["ticker"])
+                if entry is None or (entry["date"], entry["ticker"]) != (
+                    update["trade_date"], update["ticker"]
+                ):
+                    raise MemoryFormatError("memory archive pending ID and key required")
+                raw, alpha, days = update["raw_return"], update["alpha_return"], update["holding_days"]
+                if type(raw) not in (float, int) or type(alpha) not in (float, int) or type(days) is not int:
+                    raise MemoryFormatError("invalid memory outcome")
+                try:
+                    entry.update(
+                        pending=False, raw=f"{raw:+.1%}", alpha=f"{alpha:+.1%}",
+                        holding=f"{days}d", reflection=update["reflection"],
+                    )
+                except (OverflowError, ValueError):
+                    raise MemoryFormatError("invalid memory outcome") from None
+            # Validate the whole batch before rotation can drop even one bad member.
+            if self._max_entries:
+                self._encode_archive(entries)
+                resolved = [e["entry_id"] for e in entries if not e["pending"]]
+                drop = set(resolved[:-self._max_entries])
+                entries[:] = [e for e in entries if e["entry_id"] not in drop]
 
     # --- Local publication ---
 
@@ -311,7 +602,10 @@ class TradingMemoryLog:
                 self._publish(path, original, updated.encode("utf-8"))
 
     @classmethod
-    def _publish(cls, path: Path, original: os.stat_result | None, data: bytes) -> None:
+    def _publish(
+        cls, path: Path, original: os.stat_result | None, data: bytes,
+        *, before_commit: Callable[[], None] | None = None,
+    ) -> None:
         owned = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -326,6 +620,8 @@ class TradingMemoryLog:
                 raise OSError("memory staging file changed during update")
             if original is None:
                 # First publication must fail if another file appeared.
+                if before_commit is not None:
+                    before_commit()
                 if os.name == "nt":
                     os.rename(temporary, path)
                 else:
@@ -339,6 +635,8 @@ class TradingMemoryLog:
                     or current.st_mtime_ns != original.st_mtime_ns
                 ):
                     raise OSError("memory log changed during update")
+                if before_commit is not None:
+                    before_commit()
                 os.replace(temporary, path)
         finally:
             if owned is not None:

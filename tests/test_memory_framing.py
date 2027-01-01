@@ -1,10 +1,15 @@
-"""Legacy Markdown cannot distinguish arbitrary prose from record boundaries."""
+"""Legacy Markdown framing and the explicitly isolated decision archive."""
 
+from contextlib import contextmanager
+from copy import copy, deepcopy
+from datetime import date
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from tradingagents.agents.utils.memory import TradingMemoryLog
+from tradingagents.agents.utils.memory import MemoryFormatError, TradingMemoryLog
 
 _DAY = "2026-01-02"
 _TAG = "[2026-01-03 | MSFT | Buy | +9.0% | +8.0% | 5d]"
@@ -198,3 +203,204 @@ def test_propagate_keeps_audited_decision_when_older_reflection_is_rejected(tmp_
     assert (tmp_path / "memory.md").read_bytes().startswith(before)
     assert graph.memory_log.get_past_context("AAPL") == ""
     assert "forged" not in caplog.text
+
+
+def _new_archive(tmp_path):
+    return TradingMemoryLog.create_archive(
+        {"memory_log_path": tmp_path / "history.json"},
+        archive_format="archive-v1", path=tmp_path / "archive.md",
+    )
+
+
+def test_archive_requires_explicit_format_and_fresh_separate_path(tmp_path):
+    old, new = tmp_path / "history.json", tmp_path / "archive.md"
+    for legacy, mode, path in (
+        (old, "unknown", new), (old, "markdown", new), (old, "archive-v1", old),
+        (old, "archive-v1", None), (None, "archive-v1", new),
+        (old, "archive-v1", "relative"), (old, "archive-v1", str(old) + ".lock.sqlite3"),
+        (new / "legacy.md", "archive-v1", new),
+    ):
+        with pytest.raises(MemoryFormatError):
+            TradingMemoryLog.create_archive(
+                {"memory_log_path": legacy}, archive_format=mode, path=path,
+            )
+    assert not list(tmp_path.iterdir())
+    new.write_bytes(b"")
+    with pytest.raises(FileExistsError):
+        _new_archive(tmp_path)
+    assert new.read_bytes() == b""
+
+
+def test_graph_config_cannot_opt_into_manual_archive(tmp_path, monkeypatch):
+    from tradingagents.dataflows import config
+
+    old, new = tmp_path / "history.json", tmp_path / "archive.md"
+    inherited = {"memory_log_format": "archive-v1", "memory_archive_path": new}
+    monkeypatch.setattr(config, "_config", inherited)
+    legacy = TradingMemoryLog(config.preview_config({"memory_log_path": old}))
+    disabled = TradingMemoryLog(config.preview_config({"memory_log_path": None}))
+    _append(legacy)
+    _append(disabled)
+    assert legacy.load_entries() == legacy.get_pending_entries() and legacy.load_entries()
+    assert disabled.load_entries() == [] and not new.exists()
+    assert config.get_config() == inherited
+    with pytest.raises(MemoryFormatError):
+        legacy.update_with_outcome(**_outcome(reflection="notes\r"))
+
+
+def test_mixed_markdown_batch_rejects_any_archive_id_before_rotation(tmp_path):
+    path = tmp_path / "memory.md"
+    legacy = TradingMemoryLog({"memory_log_path": path, "memory_log_max_entries": 1})
+    _append(legacy, "XYZ")
+    legacy.update_with_outcome(**_outcome(ticker="XYZ"))
+    _append(legacy)
+    _append(legacy, "MSFT")
+    before = path.read_bytes()
+    for item in (
+        {"entry_id": "a" * 32, "outcome": _outcome()},
+        _outcome(entry_id=None), _outcome(entry_id="a" * 32, extra=True),
+        MappingProxyType(_outcome(entry_id="a" * 32)),
+    ):
+        with pytest.raises(MemoryFormatError):
+            legacy.batch_update_with_outcomes([_outcome(ticker="MSFT"), item])
+        assert path.read_bytes() == before
+    legacy.batch_update_with_outcomes([_outcome(ticker="MSFT")])
+    assert [e["ticker"] for e in legacy.load_entries()] == ["NVDA", "MSFT"]
+
+
+def test_manual_archive_requires_audited_publication(tmp_path):
+    from tests.test_decision_graph_v2 import _permitted_policy_case, _PermittedPropagateHarness
+
+    policy, _, selection, evidence = _permitted_policy_case()
+    graph = _PermittedPropagateHarness(tmp_path, policy, selection, evidence)
+    state, signal = graph.propagate("NVDA", "2026-01-10")
+    original = (tmp_path / "memory.md").read_bytes()
+    log = TradingMemoryLog.create_archive(
+        {"memory_log_path": tmp_path / "memory.md"},
+        archive_format="archive-v1", path=tmp_path / "archive.md",
+    )
+    uid = log.store_trading_decision("NVDA", "2026-01-10", state)
+    [record] = log.load_entries()
+    assert record["decision"] == state["final_trade_decision"] and signal == "Buy"
+    assert record["decision_audit_sha256"] == state["decision_audit_sha256"]
+    assert uid == record["entry_id"] == log.store_trading_decision("NVDA", record["date"], state)
+    with pytest.raises(ValueError):
+        log.store_trading_decision("NVDA", record["date"], dict(state, decision_audit_sha256=""))
+    with pytest.raises(MemoryFormatError):
+        log.store_trading_decision("MSFT", record["date"], state)
+    assert (tmp_path / "memory.md").read_bytes() == original
+
+
+def test_current_markdown_write_failure_escapes_graph(tmp_path, monkeypatch):
+    from tests.test_decision_graph_v2 import _permitted_policy_case, _PermittedPropagateHarness
+
+    policy, _, selection, evidence = _permitted_policy_case()
+    graph = _PermittedPropagateHarness(tmp_path, policy, selection, evidence)
+    monkeypatch.setattr(graph.memory_log, "_publish", Mock(side_effect=OSError("current write")))
+    with pytest.raises(OSError, match="current write"):
+        graph.propagate("NVDA", "2026-01-10")
+    assert graph.memory_log.load_entries() == []
+
+
+@pytest.fixture
+def synthetic_rendering(monkeypatch):
+    """Exercise the codec separately from the real decision renderer and authorization."""
+    from tradingagents import terminal_contract
+    from tradingagents.agents.managers import direction_selector
+    from tradingagents.evidence import InstrumentKind
+
+    prose = "  原文\r\nDECISION:\n  引文\u2028尾行\r"
+    note = "  REFLECTION:\n第一行\r\n第二行\t\r"
+    decision = SimpleNamespace(
+        rating=SimpleNamespace(value="Hold"), as_of_date=date.fromisoformat(_DAY),
+        instrument=SimpleNamespace(symbol="NVDA", instrument_kind=InstrumentKind.EQUITY),
+    )
+    monkeypatch.setattr(terminal_contract, "authorized_trading_decision_from_state", lambda _: decision)
+    monkeypatch.setattr(direction_selector, "render_trading_decision", lambda _: prose)
+    return prose, note
+
+
+@pytest.mark.parametrize("stage", ["cleanup", "receipt", "close"])
+def test_unconfirmed_archive_publication_is_inspect_only(tmp_path, monkeypatch, synthetic_rendering, stage):
+    log = _new_archive(tmp_path)
+    target = tmp_path / "archive.md"
+    state = {"decision_audit_sha256": "a" * 64}
+    lstat = Path.lstat
+    locked = log._locked
+
+    @contextmanager
+    def fail_on_close():
+        with locked():
+            yield
+        raise OSError("close")
+
+    def fail_after_publication(path):
+        if path.parent == tmp_path and target.exists() and (
+            (stage == "cleanup" and path.name.startswith(".memory-"))
+            or (stage == "receipt" and path == target)
+        ):
+            raise OSError(stage)
+        return lstat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", fail_after_publication)
+        if stage == "close":
+            patch.setattr(log, "_locked", fail_on_close)
+        with pytest.raises(OSError, match=stage):
+            log.store_trading_decision("NVDA", _DAY, state)
+    before = target.read_bytes()
+    [record] = TradingMemoryLog.decode_archive_v1(before)
+    assert record["pending"]
+    monkeypatch.setattr(log, "_locked", Mock(side_effect=AssertionError("unexpected lock")))
+    with pytest.raises(MemoryFormatError, match="unconfirmed"):
+        log.load_entries()
+    with pytest.raises(MemoryFormatError, match="unconfirmed"):
+        log.store_trading_decision("NVDA", _DAY, state)
+    with pytest.raises(MemoryFormatError, match="unconfirmed"):
+        log.update_with_outcome(**_outcome(entry_id=record["entry_id"]))
+    with pytest.raises(FileExistsError):
+        _new_archive(tmp_path)
+    assert target.read_bytes() == before
+
+
+def test_archive_manual_round_trip_id_binding_and_exclusive_writer(tmp_path, synthetic_rendering):
+    old, new = tmp_path / "history.json", tmp_path / "archive.md"
+    old.write_bytes(b"original")
+    log, second = _new_archive(tmp_path), _new_archive(tmp_path)
+    prose, note = synthetic_rendering
+    a, b = ({"decision_audit_sha256": c * 64} for c in "ab")
+    first = log.store_trading_decision("NVDA", _DAY, a)
+    with pytest.raises(FileExistsError):
+        second.store_trading_decision("NVDA", _DAY, b)
+    with pytest.raises(FileExistsError):
+        _new_archive(tmp_path)
+    other = log.store_trading_decision("NVDA", _DAY, b)
+    assert first != other and log.get_pending_entries() == []
+    before = new.read_bytes()
+    for duplicate in (copy(log), deepcopy(log)):
+        with pytest.raises(MemoryFormatError):
+            duplicate.update_with_outcome(**_outcome(entry_id=first))
+    item = {"entry_id": first, "outcome": _outcome()}
+    for invalid in (
+        _outcome(), item, {"entry_id": other, "outcome": _outcome(ticker="MSFT")},
+        {"entry_id": other, "outcome": _outcome(extra=True)},
+        {"entry_id": other, "outcome": _outcome(holding_days=True)},
+        {"entry_id": other, "outcome": _outcome(raw_return=float("nan"))},
+    ):
+        with pytest.raises(MemoryFormatError):
+            log.batch_update_with_outcomes([item, invalid])
+        assert new.read_bytes() == before
+    log.update_with_outcome(**_outcome(entry_id=first, reflection=note))
+    with pytest.raises(MemoryFormatError):
+        log.update_with_outcome(**_outcome(entry_id=first))
+    done, pending = log.load_entries()
+    assert done["decision"] == prose and done["reflection"] == note
+    assert pending["entry_id"] == other and pending["pending"]
+    assert not log.get_past_context("NVDA") and not log.get_past_context("MSFT")
+    assert TradingMemoryLog.decode_archive_v1(new.read_bytes()) == [done, pending]
+    with pytest.raises(MemoryFormatError):
+        TradingMemoryLog.decode_archive_v1(before.replace(b"archive-v1", b"archive-v2"))
+    new.write_bytes(before)
+    with pytest.raises(MemoryFormatError):
+        log.update_with_outcome(**_outcome(entry_id=other))
+    assert old.read_bytes() == b"original" and new.read_bytes() == before
