@@ -474,31 +474,3 @@ def test_cli_invalid_acceptance_mode_fails_before_output_or_transport(tmp_path, 
         _news_cli(monkeypatch, output, mode="all-success")
     assert exc.value.code == 2
     assert not output.exists()
-
-
-@pytest.mark.parametrize("projection", [False, True], ids=["exact", "projection"])
-@pytest.mark.parametrize("change", ["failed", "missing"])
-@pytest.mark.parametrize("stage", ["network", "http", "decode", "sdk", "production", "receipt", "retained-representation"])
-def test_cli_content_replay_rejects_failed_or_missing_source_stage(tmp_path, monkeypatch, projection, change, stage):
-    from tradingagents import news_diagnostic as diagnostic
-
-    source = tmp_path / "input"
-    source.mkdir()
-    diagnostic.capture(
-        source, get=synthetic_get(extra={"message": "synthetic metadata"} if projection else None),
-        start="2026-10-05", end="2026-10-12",
-    )
-    path = source / "capture.json"
-    receipt = json.loads(path.read_text())
-    if stage == "retained-representation":
-        stage = "projection" if projection else "retention"
-    if change == "missing":
-        del receipt["checks"][stage]
-    else:
-        receipt["checks"][stage] = {"status": "failed", "reason": "synthetic_source_failure"}
-    path.write_text(json.dumps(receipt))
-    code, result = _news_cli(monkeypatch, tmp_path / "output", replay=source, mode="news-content")
-    assert code == 1
-    assert not result["acceptance"]["passed"]
-    assert not result["acceptance"]["goals"]["news-content"]
-    assert not result["acceptance"]["content_source_passed"]

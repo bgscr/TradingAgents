@@ -418,17 +418,63 @@ def test_cli_news_content_accepts_current_capture_and_exact_replay(tmp_path, ver
     assert receipt["selection"]["coverage"] == "unknown"
 
 
+@pytest.mark.parametrize("change", ["missing", "failed"])
 @pytest.mark.parametrize("stage", [
     "network", "http", "decode", "retention", "parser", "adapter", "production", "receipt",
 ])
-def test_cli_content_requires_every_capture_stage(verified_capture, stage):
+def test_cli_content_requires_every_capture_stage(tmp_path, monkeypatch, verified_capture, stage, change):
+    from curl_cffi import requests as curl_requests
+
     from scripts.diagnose_public_news import _acceptance
+    from tests.test_news_diagnostic import _news_cli
 
     receipt = verified_capture
-    del receipt["checks"][stage]
-    assert not _acceptance(receipt, "news-content")["passed"]
-    receipt["checks"][stage] = {"status": "failed"}
-    assert not _acceptance(receipt, "news-content")["passed"]
+    assert _acceptance(receipt, "news-content")["passed"] is True
+    # Keep the positive capture flag and all digests intact. Only the source stage changes.
+    if change == "missing":
+        del receipt["checks"][stage]
+    else:
+        receipt["checks"][stage] = {"status": "failed"}
+    assert _acceptance(receipt, "news-content")["passed"] is False
+    path = tmp_path / "capture.json"
+    evidence = json.dumps(receipt).encode()
+    path.write_bytes(evidence)
+    body = (tmp_path / "public-response.bin").read_bytes()
+
+    transport = Mock(side_effect=pytest.fail.Exception("unexpected replay transport"))
+    monkeypatch.setattr(curl_requests, "get", transport)
+    output = tmp_path / "replay"
+    code, replay = _news_cli(monkeypatch, output, replay=tmp_path, mode="news-content")
+    transport.assert_not_called()
+    reservation = json.loads((output / "reservation.json").read_bytes())
+    assert reservation["live"] is False
+    assert reservation["physical_request_limit"] == 0
+    assert replay["checks"]["network"]["reason"] == "offline_fixture"
+    assert replay["replay_kind"] == "exact_bytes"
+    for name in ("network", "http", "decode", "retention", "parser", "adapter", "production"):
+        assert replay["checks"][name]["status"] == "passed", name
+    for field in (
+        "ticker", "transport", "source_bindings", "request_fingerprint", "window",
+        "artifact_sha256", "adapter_frame_sha256",
+    ):
+        assert replay[f"same_{field}"] is True, field
+        assert replay[field] == receipt[field], field
+    assert replay["response_sha256"] == receipt["saved_body_sha256"] == hashlib.sha256(body).hexdigest()
+    assert replay["qualification_authority"] is False
+    assert replay["source_capture_passed"] is False
+    assert replay["checks"]["replay"]["status"] == "failed"
+    assert replay["checks"]["replay"]["reason"] == "source_capture_failed"
+    assert replay["acceptance_passed"] is False
+    assert code == 1
+    assert replay["acceptance"] == {
+        "mode": "news-content", "passed": False,
+        "goals": {"original-text": False, "news-content": False},
+        "content_source_passed": False,
+    }
+    assert path.read_bytes() == evidence
+    assert (tmp_path / "public-response.bin").read_bytes() == body
+    assert not (output / "public-response.bin").exists()
+    assert not (output / "public-projection.txt").exists()
 
 
 @pytest.mark.parametrize("change", [
@@ -510,6 +556,9 @@ def test_cli_adapter_digest_failure_keeps_original_capture_but_blocks_replay(
     assert replay["checks"]["production"]["status"] == "passed"
     assert replay["same_source_bindings"] and replay["same_artifact_sha256"]
     assert replay["adapter_frame_sha256"] and not replay["same_adapter_frame_sha256"]
+    assert replay["qualification_authority"] is False
+    assert replay["source_capture_passed"] is True
+    assert replay["checks"]["replay"]["status"] == "failed"
     assert replay["checks"]["replay"]["reason"] == "adapter_frame_sha256_mismatch"
     assert replay["acceptance_passed"] is False
     assert replay["acceptance"]["mode"] == (mode or "original-text")
