@@ -1072,6 +1072,12 @@ def process_analyst_response(
     if acquisition_only:
         return _unavailable_result(analyst, "incomplete_acquisition", stage="initial_response", attempts=1)
 
+    if len(report_calls) > 1:
+        return _unavailable_result(
+            analyst, "validation_error", stage="initial_response", attempts=1,
+            diagnostics=diagnostics,
+        )
+
     if report_calls:
         try:
             report, claims, notes = _normalize_submission(report_calls[0]["args"], analyst)
