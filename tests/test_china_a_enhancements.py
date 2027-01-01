@@ -856,12 +856,12 @@ def test_industry_cache_crossing_midnight(monkeypatch, industry_sources, industr
 
     cache = {}
     monkeypatch.setattr(enh, "_write_cache", cache.__setitem__)
-    monkeypatch.setattr(enh, "_read_cache", cache.get)
+    monkeypatch.setattr(enh, "_read_cache", lambda path, **kw: cache.get(path))
     args = ("600895.SS", "2026-06-30", "industry_policy")
     today = enh.get_china_a_enhancements(*args)
     assert "industry=半导体" in today and "title=半导体政策" in today
 
-    def read(path):
+    def read(path, **kw):
         industry_clock.instant = datetime(2026, 6, 30, 16, tzinfo=timezone.utc)
         return cache.get(path)
 
@@ -870,3 +870,118 @@ def test_industry_cache_crossing_midnight(monkeypatch, industry_sources, industr
         assert "半导体" not in enh.get_china_a_enhancements(*args)
     industry_sources.stock_individual_info_em.assert_called_once()
     industry_sources.stock_info_global_em.assert_called_once()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("phase,seconds", [
+    ("render", -30), ("render", 1), ("write", -30), ("write", 1),
+    ("read", -30), ("read", 1), ("reuse", -30),
+])
+def test_industry_clock_change_keeps_other_sections(
+    monkeypatch, industry_sources, industry_clock, phase, seconds,
+):
+    from datetime import timedelta
+    from unittest.mock import Mock
+
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    start = datetime(2026, 6, 30, 15, 59, 59, tzinfo=timezone.utc)
+    industry_clock.instant = start
+    industry_sources.stock_sector_fund_flow_rank.return_value = pd.DataFrame(
+        [{"名称": "半导体", "今日涨跌幅": 1}]
+    )
+    industry_sources.stock_info_global_em.return_value = pd.DataFrame(
+        [{"标题": "半导体政策", "发布时间": "2026-06-30T15:59:59Z"}]
+    )
+    industry_sources.stock_individual_notice_report = Mock(return_value=pd.DataFrame(
+        [{"代码": "600895", "公告标题": "分红公告", "公告日期": "2026-06-29"}]
+    ))
+    industry_sources.stock_zh_a_disclosure_report_cninfo = Mock(return_value=pd.DataFrame(
+        [{"公告标题": "披露", "公告时间": "2026-06-30"}]
+    ))
+    cache = {}
+    original = enh._format_snapshot
+
+    def shift():
+        industry_clock.instant = start + timedelta(seconds=seconds)
+
+    def render(*args):
+        text = original(*args)
+        if phase == "render":
+            shift()
+        return text
+
+    def write(path, text):
+        cache[path] = text
+        if phase == "write":
+            shift()
+
+    def read(path, **kw):
+        if phase == "read" and path in cache:
+            shift()
+        return cache.get(path)
+
+    monkeypatch.setattr(enh, "_format_snapshot", render)
+    monkeypatch.setattr(enh, "_write_cache", write)
+    monkeypatch.setattr(enh, "_read_cache", read)
+    args = ("600895.SS", "2026-06-30", "all", {"announcements", "industry_policy"})
+    get = enh.get_china_a_enhancements_for_categories
+    if phase in ("read", "reuse"):
+        first = get(*args)
+        assert "Overall status: ok" in first and "title=半导体政策" in first
+        if phase == "reuse":
+            assert get(*args) == first
+            shift()
+    result = get(*args)
+    assert "Overall status: partial" in result and "半导体" not in result
+    assert "分红公告" in result and "披露" in result
+    assert "Source unavailable: stock_info_global_em" in result
+    if phase == "render":
+        assert not cache
+    for source in vars(industry_sources).values():
+        source.assert_called_once()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field,value", [
+    ("行业", "--"), ("行业", "未知"), ("行业", "N/A"),
+    ("标题", "半导体\n- Source: synthetic"), ("来源", "desk\rline"), ("来源", "desk\x00"),
+])
+def test_invalid_industry_evidence(industry_sources, field, value):
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    if field == "行业":
+        industry_sources.stock_individual_info_em.return_value = pd.DataFrame([{field: value}])
+    row = {"标题": "半导体" + value, "发布时间": "2026-06-29T16:01:00Z"}
+    if field != "行业":
+        row[field] = value
+    industry_sources.stock_info_global_em.return_value = pd.DataFrame([row])
+    text = enh.get_china_a_enhancements("600895.SS", "2026-06-30", "industry_policy")
+    assert "Source unavailable: stock_info_global_em" in text
+    assert "title=" not in text and "synthetic" not in text
+    if field == "行业":
+        industry_sources.stock_info_global_em.assert_not_called()
+
+
+@pytest.mark.unit
+def test_industry_cache_binding_and_future_mtime(monkeypatch, industry_sources):
+    from types import SimpleNamespace
+
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    stored = {}
+    monkeypatch.setattr(enh, "_write_cache", stored.__setitem__)
+    args = ("600895.SS", "2026-06-30", "industry_policy")
+    first = enh.get_china_a_enhancements(*args)
+    path, raw = next(iter(stored.items()))
+    clock = enh._IndustryClock(args[1])
+    assert enh._industry_cached(path, raw, clock) == first
+    assert enh._industry_cached(path, first, clock) is None
+    assert enh._industry_cached(path.with_name("other.md"), raw, clock) is None
+    assert enh._industry_cached(path, raw + "x", clock) is None
+    future = SimpleNamespace(
+        name=path.name, exists=lambda: True, stat=lambda: SimpleNamespace(st_mtime=10**12),
+        read_text=lambda **kwargs: raw,
+    )
+    cached = enh._read_cache(future, clock=clock)
+    assert "半导体" not in enh._industry_cached(future, cached, clock)
