@@ -75,9 +75,9 @@ def _cache_path(ticker: str, curr_date: str, preset: str, categories: set[str]) 
         "categories": sorted(categories),
     }
     if CATEGORY_ANNOUNCEMENTS in categories:
-        # Old rendered CNINFO entries may lack validated dates. Preserve those
-        # files, but do not reuse them under the corrected date policy.
+        # Rendered snapshots from before either validation policy are untrusted.
         identity["announcement_date_policy"] = "cninfo-dates-v1"
+        identity["eastmoney_notice_policy"] = "code-title-date-v1"
     if CATEGORY_FLOW_SENTIMENT in categories:
         identity["individual_fund_flow_projection"] = "percent-only-v1"
     key = json.dumps(identity, sort_keys=True)
@@ -496,9 +496,8 @@ def _local_date_value(value) -> tuple[str, date] | None:
     return text, parsed.date()
 
 
-def _cninfo_row_date(row: pd.Series) -> tuple[str, date] | None:
-    selected = None
-    for column in ("公告时间", "date", "公告日期", "披露日期", "鍏憡鏃ユ湡", "鎶湶鏃ユ湡"):
+def _announcement_values(row: pd.Series, columns: tuple[str, ...]):
+    for column in columns:
         if column not in row:
             continue
         value = row[column]
@@ -506,11 +505,34 @@ def _cninfo_row_date(row: pd.Series) -> tuple[str, date] | None:
                 or (isinstance(value, str) and value == "")
                 or (isinstance(value, float) and math.isnan(value))):
             continue
+        yield value
+
+
+def _announcement_row_date(row: pd.Series, columns: tuple[str, ...]) -> tuple[str, date] | None:
+    selected = None
+    for value in _announcement_values(row, columns):
         parsed = _local_date_value(value)
         if parsed is None or (selected is not None and parsed[1] != selected[1]):
             return None
         if selected is None:
             selected = parsed
+    return selected
+
+
+def _cninfo_row_date(row: pd.Series) -> tuple[str, date] | None:
+    return _announcement_row_date(
+        row, ("公告时间", "date", "公告日期", "披露日期", "鍏憡鏃ユ湡", "鎶湶鏃ユ湡")
+    )
+
+
+def _notice_text(row: pd.Series, columns: tuple[str, ...]) -> str:
+    selected = ""
+    for value in _announcement_values(row, columns):
+        if not isinstance(value, str) or not value.replace("\u3000", " ").isprintable():
+            return ""
+        if selected and selected != value:
+            return ""
+        selected = value
     return selected
 
 
@@ -555,16 +577,38 @@ def _collect_announcements(instrument, curr_date: str) -> list[SourceResult]:
             "announcement",
         )
         records = []
+        rejected = False
         for _, row in frame.head(20).iterrows():
-            title = _first_present(row, ("title", "公告标题", "标题", "鍏憡鏍囬", "鏍囬"))
-            date = _first_present(row, ("date", "公告时间", "公告日期", "鍏憡鏃堕棿", "鍏憡鏃ユ湡"))
-            if title and any(token in title for token in important):
-                records.append(f"date={date}; title={title}")
+            code = _notice_text(row, ("代码", "code", "证券代码", "股票代码", "stock_code"))
+            title = _notice_text(row, ("title", "公告标题", "标题", "鍏憡鏍囬", "鏍囬")).strip()
+            published = _announcement_row_date(
+                row, ("date", "公告时间", "公告日期", "披露日期", "鍏憡鏃堕棿", "鍏憡鏃ユ湡", "鎶湶鏃ユ湡")
+            )
+            if (
+                code != instrument.akshare_code
+                or not re.fullmatch(r"[0-9]{6}", code)
+                or not any(char.isalnum() for char in title)
+                or title.casefold() in {
+                    "nan", "nat", "none", "null", "na", "n/a", "<na>", "unknown", "未知", "无", "暂无", "暂无数据",
+                }
+                or published is None
+                or not begin_dt.date() <= published[1] <= end_dt.date()
+            ):
+                rejected = True
+                continue
+            if any(token in title for token in important):
+                records.append(f"date={published[0]}; title={title}")
             if len(records) >= 8:
                 break
-        if not records:
-            records = ["no high-priority company announcements found in the lookback window"]
-        results.append(SourceResult("stock_individual_notice_report", "ok", curr_date, tuple(records)))
+        if not records and rejected:
+            results.append(SourceResult(
+                "stock_individual_notice_report", "unavailable", None,
+                error="cannot establish announcement coverage in the requested window",
+            ))
+        else:
+            if not records:
+                records = ["no high-priority company announcements found in the lookback window"]
+            results.append(SourceResult("stock_individual_notice_report", "ok", curr_date, tuple(records)))
 
     frame, error = _call_source(
         "stock_zh_a_disclosure_report_cninfo",
