@@ -205,8 +205,10 @@ def test_production_filter_exception_preserves_reason(capture, monkeypatch):
 
 
 def test_capture_replays_exact_bytes_through_production_path(tmp_path, capture):
-    body = article_body()
+    # Valid trailing whitespace counts towards the byte limit and must survive replay.
+    body = article_body().ljust(diagnostic.LIMIT, b" ")
     result = capture(body)
+    assert result["response_bytes"] == diagnostic.LIMIT
     assert result["stage"] == "available"
     assert result["body_saved"] is result["capture_passed"] is True
     assert b"202610101234" in body and b"cookie" not in body
@@ -403,6 +405,7 @@ def test_cli_modes_keep_capture_failures(tmp_path, monkeypatch, cli_capture, mod
     if failure in {"body-write", "receipt-write"}:
         assert result["checks"][check]["exception_type"] == "PermissionError"
     if failure == "receipt-write":
+        assert result["stage"] == "receipt"
         assert result["body_saved"] is True
         assert result["checks"]["production"]["reason"] == "artifact_available"
     elif check == "parser":
