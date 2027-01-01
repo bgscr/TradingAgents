@@ -645,6 +645,35 @@ def industry_sources(monkeypatch, tmp_path, industry_clock):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("case", ["offline", "missing", "invalid"])
+def test_no_profile_terms_skip_both_sources_and_do_not_cache(industry_sources, case):
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    profile = industry_sources.stock_individual_info_em
+    if case == "offline":
+        profile.side_effect = ValueError("profile offline")
+        reason = "profile offline"
+    elif case == "missing":
+        profile.return_value = pd.DataFrame({"name": ["Ticker Name"]})
+        reason = "no industry/concept fields returned"
+    else:
+        profile.return_value = pd.DataFrame({"行业": ["未知"], "概念": ["--、N/A"]})
+        reason = "no usable industry/concept terms"
+
+    industry_sources.stock_sector_fund_flow_rank.return_value = pd.DataFrame({"名称": ["半导体"], "今日涨跌幅": [1]})
+    args = ("600895.SS", "2026-06-30", "industry_policy")
+    text = enh.get_china_a_enhancements(*args)
+    assert "Overall status: failed" in text and "Section status: failed" in text
+    assert reason in text and "- Source: " not in text
+    for source in vars(industry_sources):
+        assert f"Source unavailable: {source} (" in text
+    assert enh.get_china_a_enhancements(*args) == text
+    assert profile.call_count == 2
+    industry_sources.stock_sector_fund_flow_rank.assert_not_called()
+    industry_sources.stock_info_global_em.assert_not_called()
+
+
+@pytest.mark.unit
 def test_missing_global_news_keeps_routed_news_and_other_sources(monkeypatch, industry_sources):
     from unittest.mock import Mock
 
@@ -739,7 +768,8 @@ def test_today_sector_metrics_do_not_backfill_a_historical_report(industry_sourc
 
 
 @pytest.mark.unit
-def test_new_year_news_skips_today_industry_sources(monkeypatch, industry_sources, industry_clock):
+@pytest.mark.parametrize("today", [False, True])
+def test_new_year_news_skips_today_industry_sources(monkeypatch, industry_sources, industry_clock, today):
     from unittest.mock import Mock
 
     from tradingagents.analysis_budget import analysis_budget_scope
@@ -747,8 +777,10 @@ def test_new_year_news_skips_today_industry_sources(monkeypatch, industry_source
     from tradingagents.dataflows import interface
     from tradingagents.dataflows.config import get_config, set_config
 
-    # Still December 31 UTC, already January 1 in Shanghai.
-    industry_clock.instant = datetime(2026, 12, 31, 16, tzinfo=timezone.utc)
+    # Same UTC day, either side of Shanghai midnight.
+    industry_clock.instant = datetime(2026, 12, 31, 15 if today else 16, tzinfo=timezone.utc)
+    if today:
+        industry_sources.stock_individual_info_em.return_value = pd.DataFrame({"行业": ["--"]})
     ticker = "600895.SS"
     config = get_config()
     config.update(china_a_enhancement_preset="all", analysis_budget_enabled=True,
@@ -764,16 +796,24 @@ def test_new_year_news_skips_today_industry_sources(monkeypatch, industry_source
         return_value=pd.DataFrame({"公告标题": ["披露"], "公告时间": ["2026-12-31"]})
     )
     with analysis_budget_scope(config) as budget:
-        text = interface.route_to_vendor("get_news", ticker, "2026-12-01", "2026-12-31")
+        args = ("get_news", ticker, "2026-12-01", "2026-12-31")
+        text = interface.route_to_vendor(*args)
+        assert interface.route_to_vendor(*args) == text
     industry_sources.stock_sector_fund_flow_rank.assert_not_called()
     assert budget.receipt()["admitted_attempts"] == 0
     assert text.startswith("BASE NEWS")
     assert "分红公告" in text and "披露" in text
-    industry_sources.stock_individual_info_em.assert_not_called()
+    industry_sources.stock_individual_notice_report.assert_called_once()
+    industry_sources.stock_zh_a_disclosure_report_cninfo.assert_called_once()
+    assert industry_sources.stock_individual_info_em.call_count == int(today)
     industry_sources.stock_info_global_em.assert_not_called()
     assert "industry=半导体" not in text and "title=半导体政策" not in text
     assert "Overall status: partial" in text
-    assert "Source unavailable: stock_sector_fund_flow_rank (today-only sector data)" in text
+    assert "Section status: failed" in text
+    if today:
+        assert "Source unavailable: stock_sector_fund_flow_rank (no ticker-specific" in text
+    else:
+        assert "Source unavailable: stock_sector_fund_flow_rank (today-only sector data)" in text
 
 
 @pytest.mark.unit
@@ -963,11 +1003,14 @@ def test_invalid_industry_evidence(industry_sources, field, value):
     assert "Source unavailable: stock_info_global_em" in text
     assert "title=" not in text and "synthetic" not in text
     if field == "行业":
+        industry_sources.stock_sector_fund_flow_rank.assert_not_called()
         industry_sources.stock_info_global_em.assert_not_called()
 
 
 @pytest.mark.unit
 def test_industry_cache_binding_and_future_mtime(monkeypatch, industry_sources):
+    import hashlib
+    import json
     from types import SimpleNamespace
 
     from tradingagents.dataflows import china_a_enhancements as enh
@@ -977,6 +1020,10 @@ def test_industry_cache_binding_and_future_mtime(monkeypatch, industry_sources):
     args = ("600895.SS", "2026-06-30", "industry_policy")
     first = enh.get_china_a_enhancements(*args)
     path, raw = next(iter(stored.items()))
+    old = {"ticker": args[0], "curr_date": args[1], "preset": args[2], "categories": [args[2]],
+           "industry_projection": "timed-v2", "industry_today": True}
+    old_digest = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()[:16]
+    assert path.name != f"{old_digest}.md"
     clock = enh._IndustryClock(args[1])
     assert enh._industry_cached(path, raw, clock) == first
     assert enh._industry_cached(path, first, clock) is None

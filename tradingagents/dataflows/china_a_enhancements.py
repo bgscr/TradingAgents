@@ -83,10 +83,11 @@ def _cache_path(
     if CATEGORY_FLOW_SENTIMENT in categories:
         identity["individual_fund_flow_projection"] = "percent-only-v1"
     if CATEGORY_INDUSTRY_POLICY in categories:
-        identity["industry_projection"] = "timed-v2"
         identity["industry_today"] = (
             _IndustryClock(curr_date).check() if industry_today is None else industry_today
         )
+        # Older same-day snapshots may count a sector diagnostic as evidence.
+        identity["industry_projection"] = "timed-v3" if identity["industry_today"] else "timed-v2"
     key = json.dumps(identity, sort_keys=True)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return _cache_root() / f"{digest}.md"
@@ -667,15 +668,19 @@ def _fetch_today_sector_flow(curr_date: str) -> pd.DataFrame:
     return ak.stock_sector_fund_flow_rank(indicator="今日")
 
 
+_NO_SECTOR_TERMS = SourceResult(
+    "stock_sector_fund_flow_rank", "unavailable", None,
+    error="no ticker-specific industry/concept fields available to filter sector fund flow",
+)
+
+
 def _sector_flow_result(frame: pd.DataFrame, terms: list[str], curr_date: str) -> SourceResult:
     source = "stock_sector_fund_flow_rank"
     # Recheck after I/O. This endpoint has no observation date, even with alias columns.
     if curr_date != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat():
         return SourceResult(source, "unavailable", None, error="today-only sector data")
     if not terms:
-        return SourceResult(source, "ok", curr_date, (
-            "no ticker-specific industry/concept fields available to filter sector fund flow",
-        ))
+        return _NO_SECTOR_TERMS
 
     records = []
     matched = False
@@ -834,6 +839,7 @@ def _collect_industry_policy(
                 ("concept", "concepts", "概念", "所属概念", "概念板块"),
             )
         )
+        had_terms = bool(industry or concepts)
         industry = industry if _industry_term(industry) else ""
         concepts = [value for value in concepts if _industry_term(value)]
         profile_terms = [term for term in [industry, *concepts] if term]
@@ -844,11 +850,21 @@ def _collect_industry_policy(
             records.append(
                 f"stock_code={instrument.akshare_code}; concepts={', '.join(concepts[:5])}"
             )
-        if not records:
-            records = [
-                f"stock_code={instrument.akshare_code}; no industry/concept fields returned"
-            ]
-        results.append(SourceResult("stock_individual_info_em", "ok", curr_date, tuple(records)))
+        if records:
+            results.append(SourceResult("stock_individual_info_em", "ok", curr_date, tuple(records)))
+        else:
+            reason = "no usable industry/concept terms" if had_terms else "no industry/concept fields returned"
+            results.append(SourceResult(
+                "stock_individual_info_em", "unavailable", None,
+                error=f"stock_code={instrument.akshare_code}; {reason}",
+            ))
+
+    if not profile_terms:
+        if not clock.check():
+            return _industry_unavailable()
+        results.append(_NO_SECTOR_TERMS)
+        results.append(SourceResult("stock_info_global_em", "unavailable", None, error="no industry/concept terms"))
+        return results
 
     frame, error = call_today(
         "stock_sector_fund_flow_rank",
@@ -862,10 +878,6 @@ def _collect_industry_policy(
         results.append(_sector_flow_result(frame, profile_terms, curr_date))
 
     source = "stock_info_global_em"
-    if not profile_terms:
-        results.append(SourceResult(source, "unavailable", None, error="no industry/concept terms"))
-        return results
-
     if not clock.check():
         return _industry_unavailable()
     observed = clock.latest
