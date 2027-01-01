@@ -333,13 +333,16 @@ def _classify(obj, expect, lookup):
             ):
                 unknown.append("usage_shape")
             a, b, c = (usage.get(k) for k in ("input_tokens", "output_tokens", "total_tokens"))
+            output_details = usage.get("output_tokens_details")
+            reasoning = output_details.get("reasoning_tokens") if type(output_details) is dict else None
             if (
                 not all(type(n) is int and 0 < n < COUNT_LIMIT for n in (a, b, c))
                 # Preserve the existing unsupervised check even for a small diagnostic request.
                 or (expect.supervised_business is not True and a <= SHORT_INPUT_LIMIT)
                 or b > expect.limit
                 or a + b != c
-                or type(usage.get("output_tokens_details")) not in (dict, type(None))
+                or type(output_details) not in (dict, type(None))
+                or (reasoning is not None and (type(reasoning) is not int or not 0 <= reasoning <= b))
             ):
                 unknown.append("usage_counts")
     return conflict, unknown, pending

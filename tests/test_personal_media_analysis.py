@@ -12,6 +12,7 @@ import pytest
 from scripts import personal_media_analysis as analysis
 from scripts.personal_analysis_news import EXPORTER_SHA256, READER_SHA256
 from scripts.personal_evidence import digest
+from scripts.personal_supplement import core_binding
 from tests.test_personal_media_pair import CHECKED, RESPONSE, export  # noqa: F401
 from tests.test_personal_preanalysis import SESSION, SYNTHETIC_BODY, TICKER, URL, article
 from tests.test_personal_reviewed_report import CITATION, run_full
@@ -126,9 +127,55 @@ def test_paired_frozen_comparison(tmp_path, monkeypatch, capsys, export):  # noq
     assert files(tmp_path) == prior
 
 
+def assert_terminal_binding(run, wrong_rating):
+    receipt = json.loads(run.status)
+    audit = json.loads(run.audit)
+    terminal = audit["terminal"]
+    coverage = receipt["decision_coverage"]
+    source = coverage["source_availability"]
+    altered = dict(coverage, source_availability=dict(source, covered_count=float(source["covered_count"])))
+    assert coverage == altered
+    bogus = dict(coverage, validated_facts={"covered_count": True, "total_count": 1, "ratio": 1.0})
+    mistyped = replace(run, status=json_bytes(dict(receipt, usage_final=1)))
+    for finite in (False, True):
+        core = core_binding(run, receipt, finite_json_only=finite)
+        assert core["report_sha256"] == digest(run.report)
+        with pytest.raises(ValueError, match="^unsealed_core$"):
+            core_binding(mistyped, receipt, finite_json_only=finite)
+        for edit in ({"rating_status": wrong_rating}, {"decision_coverage": altered}, {"decision_coverage": {}}):
+            changed = {**receipt, **edit}
+            invalid = replace(run, status=json_bytes(changed))
+            with pytest.raises(ValueError, match="^terminal_binding$"):
+                core_binding(invalid, changed, finite_json_only=finite)
+            assert compare(invalid, slot()) == {
+                "contract": analysis.CONTRACT, "attempts": 0, "external_requests": 0, "status": "invalid_core",
+            }
+        for fields, body in (
+            ({k: v for k, v in receipt.items() if k != "outcome"}, {"run": audit["run"]}),
+            (receipt, dict(audit, schema_version="3.0")),
+            (receipt, dict(audit, terminal=dict(terminal, contract_version="0.9"))),
+            (receipt, dict(audit, terminal=dict(terminal, lifecycle_status="failed"))),
+            (receipt, dict(audit, trading_decision=None, analysis_outcome_contract=None)),
+            (dict(receipt, decision_coverage=bogus), dict(audit, terminal=dict(terminal, coverage=bogus))),
+        ):
+            body.pop("audit_sha256", None)
+            checksum = digest(json_bytes(body))
+            manifest = json.loads(run.manifest)
+            export_id = manifest.pop("export_id")
+            manifest.pop("content_id")
+            manifest["audit_sha256"] = checksum
+            invalid = replace(
+                run, status=json_bytes(fields), audit=json_bytes(dict(body, audit_sha256=checksum)),
+                manifest=json_bytes(dict(manifest, export_id=export_id, content_id=digest(json_bytes(manifest)))),
+            )
+            with pytest.raises(ValueError, match="^terminal_binding$"):
+                core_binding(invalid, fields, finite_json_only=finite)
+
+
 def test_selection_and_review_fail_closed(tmp_path, monkeypatch, capsys):
     run, formal = freeze(tmp_path, monkeypatch, capsys, local_capture)
     assert formal[0][0] == 0 and len(formal[0][1]) == 27
+    assert_terminal_binding(run, "no_rating")
     prior = files(tmp_path)
     budget = slot()
     pin = run.fingerprint()
@@ -161,6 +208,7 @@ def test_selection_and_review_fail_closed(tmp_path, monkeypatch, capsys):
 def test_isolated_failures_preserve_no_rating(tmp_path, monkeypatch, capsys):
     run, formal = freeze(tmp_path, monkeypatch, capsys, local_capture, "news_constraint", 60)
     assert formal[0][0] == 3 and json.loads(run.audit)["trading_decision"] is None
+    assert_terminal_binding(run, "validated_decision")
     prior = files(tmp_path)
     original = analysis._synthetic_analyst
     calls = []

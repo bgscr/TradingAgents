@@ -6,6 +6,13 @@ import pytest
 
 from scripts import personal_bootstrap as cold
 
+PERSONAL_LLM_ENV = (
+    "TRADINGAGENTS_LLM_PROVIDER",
+    "TRADINGAGENTS_LLM_BACKEND_URL",
+    "TRADINGAGENTS_QUICK_THINK_LLM",
+    "TRADINGAGENTS_DEEP_THINK_LLM",
+)
+
 
 class SyntheticFeed:
     def __init__(self, symbol):
@@ -111,6 +118,11 @@ class SyntheticFeed:
         }
 
 
+def clear_personal_llm_env(monkeypatch):
+    for key in PERSONAL_LLM_ENV:
+        monkeypatch.delenv(key, raising=False)
+
+
 def feed_for(monkeypatch, symbol):
     import socket
 
@@ -155,6 +167,7 @@ def feed_for(monkeypatch, symbol):
         current_incremental,
     ):
         monkeypatch.setattr(module, "datetime", Clock)
+    clear_personal_llm_env(monkeypatch)
     for k in personal_full.TRANSPORT_OVERRIDES:
         monkeypatch.delenv(k, raising=False)
         monkeypatch.delenv(k.lower(), raising=False)

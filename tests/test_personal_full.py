@@ -13,6 +13,7 @@ import pytest
 
 from scripts import personal_full as personal, personal_graph
 from tests import test_budget_readiness, test_tushare_current_incremental
+from tests.test_personal_bootstrap import PERSONAL_LLM_ENV, clear_personal_llm_env
 
 config = test_budget_readiness.config
 rig = test_tushare_current_incremental.rig
@@ -168,6 +169,115 @@ def test_project_credentials_use_one_local_source(tmp_path, monkeypatch):
         stream.write("TUSHARE_TOKEN=example-three\n")
     with pytest.raises(ProjectCredentialError, match="duplicate_key"):
         personal.credentials()
+
+
+@pytest.fixture
+def entry_preferences(monkeypatch):
+    values, reads = {}, []
+
+    def get(name, default=None):
+        assert name in PERSONAL_LLM_ENV
+        reads.append(name)
+        return values.get(name, default)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected path, credential or research access")
+
+    monkeypatch.setattr(personal, "os", SimpleNamespace(environ=SimpleNamespace(get=get)))
+    monkeypatch.setattr(personal, "local_path", forbidden)
+    monkeypatch.setattr(personal, "credentials", forbidden)
+    monkeypatch.setattr(personal_graph, "run", forbidden)
+    return values, reads
+
+
+@pytest.mark.parametrize("mode", ["--check-only", "--run"])
+@pytest.mark.parametrize("extra", [
+    (), ("--basic",), ("--prepared-data",), ("--basic", "--prepared-data"),
+    ("--supplement-evidence", "--supplement-replay-sha256", "a" * 64),
+    ("--fetch-eastmoney-ratio", "--tushare-points", "5000"),
+])
+@pytest.mark.parametrize(("selection", "blocked"), [
+    ({}, False),
+    (dict.fromkeys(PERSONAL_LLM_ENV, ""), False),
+    ({"TRADINGAGENTS_QUICK_THINK_LLM": "deepseek-flash"}, False),
+    ({"TRADINGAGENTS_LLM_PROVIDER": "DeepSeek",
+      "TRADINGAGENTS_LLM_BACKEND_URL": "https://api.deepseek.com"}, False),
+    ({"TRADINGAGENTS_LLM_PROVIDER": "deepseek",
+      "TRADINGAGENTS_LLM_BACKEND_URL": "https://api.deepseek.com/v1",
+      "TRADINGAGENTS_QUICK_THINK_LLM": "deepseek-v4-flash",
+      "TRADINGAGENTS_DEEP_THINK_LLM": "deepseek-v4-pro"}, False),
+    ({"TRADINGAGENTS_LLM_PROVIDER": "OpenAI"}, True),
+    ({"TRADINGAGENTS_LLM_PROVIDER": "openai",
+      "TRADINGAGENTS_QUICK_THINK_LLM": "deepseek-v4-flash"}, True),
+    ({"TRADINGAGENTS_QUICK_THINK_LLM": "gpt-6.3-astra"}, True),
+    ({"TRADINGAGENTS_LLM_PROVIDER": "deepseek",
+      "TRADINGAGENTS_DEEP_THINK_LLM": "gpt-6.2-sol"}, True),
+    ({"TRADINGAGENTS_LLM_BACKEND_URL": "https://api.openai.com/v1"}, True),
+    ({"TRADINGAGENTS_LLM_PROVIDER": "deepseek",
+      "TRADINGAGENTS_LLM_BACKEND_URL": "https://api.deepseek.com.invalid/private-marker"}, True),
+    ({"TRADINGAGENTS_LLM_BACKEND_URL": "https://api.deepseek.com/v1/"}, True),
+    ({"TRADINGAGENTS_LLM_PROVIDER": "synthetic-private-marker"}, True),
+])
+def test_personal_llm_selection(monkeypatch, capsys, entry_preferences, mode, extra, selection, blocked):
+    values, _ = entry_preferences
+    values.update(selection)
+    args = ["--ticker", "600895.SH", mode, *extra]
+    if not blocked:
+        class ReachedLocalPreflight(Exception):
+            pass
+
+        def first_path(_):
+            raise ReachedLocalPreflight
+
+        monkeypatch.setattr(personal, "local_path", first_path)
+        with pytest.raises(ReachedLocalPreflight):
+            personal.main(args)
+        return
+
+    assert personal.main(args) == 2
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert output.out == json.dumps({
+        "status": "not_started", "error": "personal_llm_selection_unsupported",
+        "preflight_ready": False, "report_written": False, "rating_status": "not_run",
+        "admitted_attempts": 0, "data_attempts": 0, "financial_attempts": 0, "model_attempts": 0,
+    }) + "\n"
+
+
+@pytest.mark.parametrize("mode", ["--check-only", "--run"])
+def test_points_precede_llm_selection(capsys, entry_preferences, mode):
+    values, reads = entry_preferences
+    values["TRADINGAGENTS_LLM_PROVIDER"] = "openai"
+    args = ["--ticker", "600895.SH", mode, "--fetch-eastmoney-ratio"]
+    with pytest.raises(SystemExit) as exc:
+        personal.main([*args, "--tushare-points", "-1"])
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out and "--tushare-points must be nonnegative" in output.err
+    for extra in ([], ["--tushare-points", "4999"]):
+        assert personal.main([*args, *extra]) == 2
+        output = capsys.readouterr()
+        assert not output.err
+        assert json.loads(output.out)["error"] == "moneyflow_dc_points_requirement"
+    assert not reads
+
+
+def test_archival_replay_ignores_llm_selection(monkeypatch, capsys, entry_preferences):
+    values, reads = entry_preferences
+    values["TRADINGAGENTS_LLM_PROVIDER"] = "openai"
+
+    def replay(root, ticker, run_id, digest):
+        assert (ticker, run_id, digest) == ("600895.SH", "a" * 32, "b" * 64)
+        return {"status": "synthetic_replay"}
+
+    monkeypatch.setitem(sys.modules, "scripts.personal_media_replay", SimpleNamespace(replay=replay))
+    assert personal.main([
+        "--ticker", "600895.SH", "--replay-archival-media",
+        "--media-run-id", "a" * 32, "--media-packet-sha256", "b" * 64,
+    ]) == 0
+    output = capsys.readouterr()
+    assert not output.err and json.loads(output.out) == {"status": "synthetic_replay"}
+    assert not reads
 
 
 def test_refuse_unconfigured_provider_before_graph():
@@ -436,6 +546,7 @@ def test_real_personal_graph_to_chinese_report(
     synthetic_account(config)
     monkeypatch.setattr(default_config, "DEFAULT_CONFIG", config)
     monkeypatch.setattr(active_config, "_config", config)
+    clear_personal_llm_env(monkeypatch)
     for key in personal.TRANSPORT_OVERRIDES:
         monkeypatch.delenv(key, raising=False)
         monkeypatch.delenv(key.lower(), raising=False)

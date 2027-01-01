@@ -175,6 +175,21 @@ class ResponseTests(unittest.TestCase):
         doc["usage"]["total_tokens"] = 20
         self.assertEqual(classify(doc).unknowns, ("usage_counts",))
 
+    def test_reasoning_count_is_checked_independently(self):
+        for value in (True, -1, 1.5, 18, 1_000_000, SENSITIVE):
+            with self.subTest(value=value):
+                doc = envelope()
+                doc["usage"]["output_tokens_details"]["reasoning_tokens"] = value
+                result = classify(doc)
+                self.assertEqual((result.status, result.unknowns), ("unknown", ("usage_counts",)))
+                self.assertEqual(result.usage.total_tokens, 1042)
+        for value in (None, 0, 17):
+            doc = envelope()
+            doc["usage"]["output_tokens_details"]["reasoning_tokens"] = value
+            result = classify(doc)
+            self.assertEqual(result.status, "complete")
+            self.assertEqual(result.usage.reasoning_tokens, value)
+
     def test_unknown_provider_status_and_private_content_are_not_echoed(self):
         doc = envelope()
         doc.update(status=SENSITIVE, error={"message": SENSITIVE}, refusal=SENSITIVE)
