@@ -1,8 +1,8 @@
 # Isolated data diagnostics
 
-These entry points do not load the operator's local profile, `.env`, production
-databases, reports or checkpoints. Use a new output directory outside the checkout
-for every invocation. Failed reservations are retained and cannot be resumed.
+The standalone examples below do not load the operator's local profile, `.env`,
+production databases, reports or checkpoints. Use a fresh output directory
+outside the checkout for each invocation. Keep failed runs and never resume them.
 Python must be the existing project virtual environment with `-I -S -B`; no
 installation is performed. The checked-in instrument registry and its checksum
 are the authority source; the operator's runtime identity configuration is not read.
@@ -12,8 +12,19 @@ are the authority source; the operator's runtime identity configuration is not r
 From the checkout, an entirely offline example is:
 
 ```powershell
-& '.\.venv\Scripts\python.exe' -I -S -B scripts/accept_financial_statements.py --output '<new-output-directory>' --destination https://api.tushare.pro --account synthetic-offline --as-of 2026-10-15
+$diagnosticParent = (Get-Item -LiteralPath .).Parent.FullName
+$offlineOutput = Join-Path $diagnosticParent 'EXAMPLE-NEW-OFFLINE-RUN'
+& ./.venv/Scripts/python.exe -I -S -B scripts/accept_financial_statements.py --output $offlineOutput --destination https://api.tushare.pro --account synthetic-offline --as-of 2026-10-15 --ticker 600895.SH
 ```
+
+Use an approved, writable parent and a new directory name. The example builds
+an absolute sibling path without `..` components. Avoid links and reparse
+points. The example ticker selects synthetic inputs for this offline check.
+
+`contract.json` binds the request and sources. Each worker exclusively creates
+`<phase>-started.json` before work. The first phase is `synthetic` or `live`.
+The `reuse` worker must match all six outcomes and their original timestamps
+with zero client creation attempts and zero physical requests.
 
 Without `--authorize-live`, the first worker substitutes only the HTTPS connection
 with synthetic statement responses. It exercises the production HTTPS JSON parser,
@@ -28,12 +39,12 @@ Guard self-probes and import-time blocked operations are reported separately fro
 application access. These are defense-in-depth guards, not an OS sandbox or native
 qualification. `result.json` must report `passed: true`; setup failure is not a pass.
 
-For a future user-authorized live acceptance, use the same command with a fresh
-directory, the explicitly authorized `--destination`, a non-secret `--account`
-scope label, and `--authorize-live`. An interactive hidden prompt asks for the
-token only in the first worker. There is no environment/token-file discovery,
-token argument, credential migration or saved token. Do not execute this mode
-without fresh authorization for the exact destination and account credential use.
+Live acceptance requires fresh authorization for the exact `--ticker`,
+`--destination` and account. Use a non-secret `--account` label, an explicit
+`--as-of` date and a new `--output` directory. Only an authorized live run
+uses `--authorize-live`. The standalone live worker prompts once for the
+token with input hidden. It does not accept a token argument, discover it
+in the environment or save it. The offline example grants no live access.
 
 The selected destination is mandatory and has no default:
 
@@ -46,9 +57,12 @@ The two destinations remain separate cache identities. Neither the SDK's HTTP
 default nor either HTTPS host is chosen on the user's behalf. A synthetic example
 does not establish a live destination preference. See [CURRENT statements](current-financial-statements.md).
 
-Live mode is fixed to `600895.SH`, three statement endpoints, one shared six-year
-announcement window ending at `--as-of`, at most three physical POST invocations,
-one per endpoint. TLS verification remains enabled; redirects/retries are disabled.
+The standalone worker requires an authoritative mainland equity denominated
+in CNY. The three statements share an announcement window from January 1
+of the year six years before `--as-of` through the specified date, inclusive.
+For example, `2026-10-15` selects `2020-01-01` through `2026-10-15`.
+Live mode permits at most three physical POST attempts, one per endpoint.
+TLS verification stays enabled. The client neither redirects nor retries.
 The first unavailable or degraded view stops the whole acceptance, including empty,
 permission, rate limit, malformed response, timeout or persistence failure. It does
 not call a model or ordinary analysis CLI. Only a fully successful acquisition
@@ -68,7 +82,7 @@ Both require `--output NEW_DIRECTORY`, an explicit `--ticker` of `600895.SH` or
 as `--start YYYY-MM-DD --end YYYY-MM-DD`. The diagnostic validates this scope
 before creating output. The standard Personal Full entry selects its ticker independently.
 Select the exit-status goal with `--acceptance-mode news-content|original-text`.
-Omitting this option preserves the legacy `original-text` behavior.
+The default is `original-text` under the v4 contract.
 Offline regression uses synthetic captures and replay. Live mode requires its own
 explicit authorization; neither this tool nor an offline pass grants one.
 
@@ -83,6 +97,10 @@ and 0 for replay. Replay supplies the retained bytes as a local HTTP 200 fixture
 Its `network` check can pass with `offline_fixture` and `request_count=1`
 because the counter includes the call to the supplied transport.
 
+`reservation.json` records the ticker, transport, window, page, acceptance mode
+and request limit. Replay checks the capture scope before writing this file.
+An invalid capture can leave a new output directory without a reservation.
+
 The shared `checks` are `network`, `http`, `decode`, `retention`, `parser`,
 `adapter` and `production`. Capture adds `receipt` for writing `capture.json`
 and marks `replay` as `not_requested`. Offline replay checks `replay` separately.
@@ -90,6 +108,10 @@ and marks `replay` as `not_requested`. Offline replay checks `replay` separately
 and optional exception types. Capture alone leaves `acceptance_passed=false`.
 Import/dependency or guard failure remains a setup failure and can stop
 before a normal receipt. HTTP 200 alone never means recovery.
+
+On a transport exception, `checks.network.transport_detail` may record a
+`news-transport-error-v1` chain of up to eight nodes with fixed labels and
+allowlisted error numbers. Missing detail never clears the failure or allows a retry.
 
 The CLI records `acceptance.mode`, `acceptance.passed` and both independent
 `acceptance.goals` in its new `result.json` and stdout. The reservation records
@@ -131,6 +153,10 @@ parser's in-memory handling of extensions cannot rescue rejected bytes. Retentio
 alone does not establish business status or usable articles. For example, the
 basic shape can retain an empty list.
 
+For `result.cmsArticleWebOld`, `articles_missing` means absent, `articles_null`
+means JSON null, and `articles_not_list` means another non-list type. None
+establishes zero articles or a completed selection.
+
 There is no `public-projection.txt` fallback. Both `projection_saved` and
 `projection_replay_passed` stay false. Old contracts and projection-only
 captures cannot be replayed by this CLI.
@@ -148,6 +174,10 @@ be retroactively supplemented.
 Shanghai dates and checks the symbol or supplied alias in the title or content.
 One search page leaves coverage unknown. Neither goal verifies article bodies,
 authenticity or historical availability.
+
+Unobserved selection counts are null. Counts stop at 65535. If a count exceeds
+that limit, `selection.counts_saturated` is true. The CLI prints
+`callback_matches` only during replay.
 
 `--replay` reads only `capture.json` and `public-response.bin` from the source.
 The CLI requires v4, matching ticker, transport and window, and `body_saved=true`.
@@ -190,5 +220,12 @@ Old failed evidence is never overwritten, and this repair grants no further GETs
 ### Example replay of an already approved v4 capture
 
 ```powershell
-& '.\.venv\Scripts\python.exe' -I -S -B scripts/diagnose_public_news.py --replay '<reviewed-capture-directory>' --ticker 600895.SH --transport direct --output '<new-output-directory>' --start 2026-10-05 --end 2026-10-12 --acceptance-mode news-content
+$diagnosticParent = (Get-Item -LiteralPath .).Parent.FullName
+$captureRoot = Join-Path $diagnosticParent 'approved-capture'
+$replayOutput = Join-Path $diagnosticParent 'NEW-replay'
+& ./.venv/Scripts/python.exe -I -S -B scripts/diagnose_public_news.py --replay $captureRoot --output $replayOutput --start 2026-10-05 --end 2026-10-12 --ticker 600895.SH --transport direct --acceptance-mode news-content
 ```
+
+Use an existing, permitted v4 capture with the same ticker, transport and
+window. Replay reads it locally. Choose a fresh output path in an approved
+external directory. Use ordinary paths without links or `..` components.
