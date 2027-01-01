@@ -28,34 +28,29 @@ Descriptions and prompts are locally maintained for narrow roles, bounded verifi
 evidence integrity and an unambiguous read-only/writing split. The upstream license is retained.
 
 The committed migration `d50d7434f7fea4b5877014dd2aeb60d2f156ddd4` changed the primary
-roles to Astra but left this document's former GPT-5.6-only restriction stale. That
-restriction is superseded by the recorded migration and the present tooling refresh.
-The refresh retains every role's existing model, effort, sandbox mode and MCP settings:
+roles to Astra. The current role TOMLs require `gpt-6.3-astra` with at least
+`high` reasoning effort; `reviewer` requires `xhigh`. This refresh changes only
+the intended model and effort fields of affected roles, not sandbox mode,
+MCP settings, responsibilities or permissions.
 
-- `gpt-6-astra`: CLI at `medium`, reviewer at `xhigh`, other primary specialists at `high`.
-- `gpt-5.6-terra`: test automation and documentation research at `medium`.
-- `gpt-5.6-luna`: prompt regression assessment at `medium`.
+The 2026-09-12 tooling review checked the then-current identifiers and efforts
+against Codex CLI 0.153.4. That historical validation does not establish current
+account availability or the effective settings of a new session. Verify the
+loaded role, model, effort and permissions before dispatch. Choose Fast mode
+case by case; speed never lowers review or execution requirements.
 
-The 2026-09-12 tooling review checked these identifiers/efforts against Codex CLI
-0.153.4's bundled catalog. This is historical validation, not a claim about the
-current account's model availability or the effective settings of a new session.
-The individual TOML files are the source of truth. Model choice never relaxes
-review or execution requirements.
+Coordination, single-writer ownership, handoff and publication requirements live
+in [AGENTS.md](../../AGENTS.md). The 2026-09-12 review checked standalone agent
+files and `max_depth = 1` with CLI 0.153.4. The 2026-10-10 integration reviewed
+`max_concurrent_threads_per_session` with CLI 0.159.2, at the then-configured
+ceiling of 2. The current [project configuration](../config.toml) declares 16
+concurrent subagents (excluding the primary) and depth 1. Neither the historical
+review nor the declared ceiling guarantees that a current session has loaded
+these settings. Apply the lower effective client or session limit.
 
-Coordination and concurrency requirements live in [AGENTS.md](../../AGENTS.md).
-The 2026-09-12 review verified standalone agent files and `max_depth = 1` with
-CLI 0.153.4. For the 2026-10-10 integration, current official configuration
-documentation and the installed CLI 0.159.2's bundled validation strings support
-`max_concurrent_threads_per_session = 2`, counting spawned threads and excluding
-the primary. This static compatibility check does not establish that an existing
-session has loaded the new project settings; no fresh role session was launched.
-
-Apply the lower of the session limit and the ceiling in AGENTS.md. Check the
-numeric limit in the [project configuration](../config.toml). Its comment about
-the former role split is historical. The coordinator enforces single-writer
-ownership across windows regardless of the thread limit.
-Verify loaded configuration and effective permissions in each actual working directory;
-neither a sibling worktree nor an external diagnostic directory inherits these files by assumption.
+Verify loaded configuration and effective permissions in each actual working
+directory; neither a sibling worktree nor an external diagnostic directory
+inherits these files by assumption.
 
 ## Updating
 
