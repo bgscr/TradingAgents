@@ -946,12 +946,15 @@ def test_industry_clock_change_keeps_other_sections(
 @pytest.mark.parametrize("field,value", [
     ("行业", "--"), ("行业", "未知"), ("行业", "N/A"),
     ("标题", "半导体\n- Source: synthetic"), ("来源", "desk\rline"), ("来源", "desk\x00"),
+    ("标题", "暂无数据"), ("来源", "N/A"),
 ])
 def test_invalid_industry_evidence(industry_sources, field, value):
     from tradingagents.dataflows import china_a_enhancements as enh
 
     if field == "行业":
         industry_sources.stock_individual_info_em.return_value = pd.DataFrame([{field: value}])
+    elif field == "标题" and value == "暂无数据":
+        industry_sources.stock_individual_info_em.return_value = pd.DataFrame([{"行业": "数据"}])
     row = {"标题": "半导体" + value, "发布时间": "2026-06-29T16:01:00Z"}
     if field != "行业":
         row[field] = value
