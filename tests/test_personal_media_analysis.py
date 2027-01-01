@@ -127,6 +127,24 @@ def test_paired_frozen_comparison(tmp_path, monkeypatch, capsys, export):  # noq
     assert files(tmp_path) == prior
 
 
+def invalid_decision_bindings(receipt, audit):
+    if receipt["outcome"] != "trading_decision":
+        return
+    terminal = audit["terminal"]
+    gate = audit["decision_gate"]
+    other = "degraded" if gate["readiness"] == "decision_ready" else "decision_ready"
+    yield receipt, dict(audit, terminal=dict(terminal, trading_decision_id="decision:" + "0" * 64))
+    yield receipt, {k: v for k, v in audit.items() if k != "decision_gate"}
+    for value in (
+        None, [], dict(gate, permitted=False), dict(gate, permitted=1),
+        dict(gate, readiness=other), dict(gate, readiness="insufficient"),
+        dict(gate, diagnostic_codes=["deterministic_gate_rejected"]),
+        dict(gate, diagnostic_codes=None), dict(gate, diagnostics=["blocked"]),
+        *({k: v for k, v in gate.items() if k != field} for field in gate),
+    ):
+        yield receipt, dict(audit, decision_gate=value)
+
+
 def assert_terminal_binding(run, wrong_rating):
     receipt = json.loads(run.status)
     audit = json.loads(run.audit)
@@ -137,11 +155,14 @@ def assert_terminal_binding(run, wrong_rating):
     assert coverage == altered
     bogus = dict(coverage, validated_facts={"covered_count": True, "total_count": 1, "ratio": 1.0})
     mistyped = replace(run, status=json_bytes(dict(receipt, usage_final=1)))
+    stale = replace(run, audit=json_bytes(dict(audit, decision_gate={})))
     for finite in (False, True):
         core = core_binding(run, receipt, finite_json_only=finite)
         assert core["report_sha256"] == digest(run.report)
         with pytest.raises(ValueError, match="^unsealed_core$"):
             core_binding(mistyped, receipt, finite_json_only=finite)
+        with pytest.raises(ValueError, match="^export_binding$"):
+            core_binding(stale, receipt, finite_json_only=finite)
         for edit in ({"rating_status": wrong_rating}, {"decision_coverage": altered}, {"decision_coverage": {}}):
             changed = {**receipt, **edit}
             invalid = replace(run, status=json_bytes(changed))
@@ -153,10 +174,12 @@ def assert_terminal_binding(run, wrong_rating):
         for fields, body in (
             ({k: v for k, v in receipt.items() if k != "outcome"}, {"run": audit["run"]}),
             (receipt, dict(audit, schema_version="3.0")),
+            (receipt, dict(audit, schema_version="3.1")),
             (receipt, dict(audit, terminal=dict(terminal, contract_version="0.9"))),
             (receipt, dict(audit, terminal=dict(terminal, lifecycle_status="failed"))),
             (receipt, dict(audit, trading_decision=None, analysis_outcome_contract=None)),
             (dict(receipt, decision_coverage=bogus), dict(audit, terminal=dict(terminal, coverage=bogus))),
+            *invalid_decision_bindings(receipt, audit),
         ):
             body.pop("audit_sha256", None)
             checksum = digest(json_bytes(body))
