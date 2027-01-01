@@ -160,10 +160,11 @@ def test_basic_still_performs_no_announcement_work(monkeypatch, tmp_path):
     assert enh.get_china_a_enhancements("600895.SS", AS_OF, "basic") == ""
 
 
-def test_old_announcement_cache_is_preserved_but_not_reused(monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy_policy", [{}, {"announcement_date_policy": "cninfo-dates-v1"}])
+def test_old_announcement_cache_is_preserved_but_not_reused(monkeypatch, tmp_path, legacy_policy):
     set_config({"data_cache_dir": str(tmp_path)})
     legacy = {"ticker": "600895.SS", "curr_date": AS_OF, "preset": "announcements",
-              "categories": ["announcements"]}
+              "categories": ["announcements"], **legacy_policy}
     digest = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()[:16]
     old = tmp_path / "china_a_enhancements" / f"{digest}.md"
     old.parent.mkdir()
@@ -213,9 +214,10 @@ def test_corrected_announcement_cache_reuses_without_extra_calls(monkeypatch, tm
 
 @pytest.mark.parametrize("category,policy", [
     ("flow_sentiment", {"individual_fund_flow_projection": "percent-only-v1"}),
-    ("industry_policy", {}),
+    ("industry_policy", {"industry_projection": "timed-v2", "industry_today": False}),
 ])
-def test_non_announcement_cache_uses_its_own_policy(tmp_path, category, policy):
+def test_non_announcement_cache_uses_its_own_policy(tmp_path, category, policy, monkeypatch):
+    monkeypatch.setattr(enh._IndustryClock, "check", lambda self: False)
     set_config({"data_cache_dir": str(tmp_path)})
     identity = {"ticker": "600895.SS", "curr_date": AS_OF, "preset": category,
                 "categories": [category], **policy}

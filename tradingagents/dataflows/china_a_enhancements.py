@@ -67,7 +67,9 @@ def _cache_root() -> Path:
     return Path(get_config()["data_cache_dir"]) / "china_a_enhancements"
 
 
-def _cache_path(ticker: str, curr_date: str, preset: str, categories: set[str]) -> Path:
+def _cache_path(
+    ticker: str, curr_date: str, preset: str, categories: set[str], *, industry_today: bool | None = None,
+) -> Path:
     identity = {
         "ticker": ticker,
         "curr_date": curr_date,
@@ -75,22 +77,29 @@ def _cache_path(ticker: str, curr_date: str, preset: str, categories: set[str]) 
         "categories": sorted(categories),
     }
     if CATEGORY_ANNOUNCEMENTS in categories:
-        # Old rendered CNINFO entries may lack validated dates. Preserve those
-        # files, but do not reuse them under the corrected date policy.
+        # Rendered snapshots from before either validation policy are untrusted.
         identity["announcement_date_policy"] = "cninfo-dates-v1"
+        identity["eastmoney_notice_policy"] = "code-title-date-v1"
     if CATEGORY_FLOW_SENTIMENT in categories:
         identity["individual_fund_flow_projection"] = "percent-only-v1"
+    if CATEGORY_INDUSTRY_POLICY in categories:
+        identity["industry_projection"] = "timed-v2"
+        identity["industry_today"] = (
+            _IndustryClock(curr_date).check() if industry_today is None else industry_today
+        )
     key = json.dumps(identity, sort_keys=True)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return _cache_root() / f"{digest}.md"
 
 
-def _read_cache(path: Path) -> str | None:
+def _read_cache(path: Path, *, clock: _IndustryClock | None = None) -> str | None:
     if not path.exists():
         return None
     age = datetime.now().timestamp() - path.stat().st_mtime
     if age > CACHE_TTL_SECONDS:
         return None
+    if age < 0 and clock is not None:
+        clock.valid = False
     return path.read_text(encoding="utf-8")
 
 
@@ -496,9 +505,8 @@ def _local_date_value(value) -> tuple[str, date] | None:
     return text, parsed.date()
 
 
-def _cninfo_row_date(row: pd.Series) -> tuple[str, date] | None:
-    selected = None
-    for column in ("公告时间", "date", "公告日期", "披露日期", "鍏憡鏃ユ湡", "鎶湶鏃ユ湡"):
+def _announcement_values(row: pd.Series, columns: tuple[str, ...]):
+    for column in columns:
         if column not in row:
             continue
         value = row[column]
@@ -506,11 +514,34 @@ def _cninfo_row_date(row: pd.Series) -> tuple[str, date] | None:
                 or (isinstance(value, str) and value == "")
                 or (isinstance(value, float) and math.isnan(value))):
             continue
+        yield value
+
+
+def _announcement_row_date(row: pd.Series, columns: tuple[str, ...]) -> tuple[str, date] | None:
+    selected = None
+    for value in _announcement_values(row, columns):
         parsed = _local_date_value(value)
         if parsed is None or (selected is not None and parsed[1] != selected[1]):
             return None
         if selected is None:
             selected = parsed
+    return selected
+
+
+def _cninfo_row_date(row: pd.Series) -> tuple[str, date] | None:
+    return _announcement_row_date(
+        row, ("公告时间", "date", "公告日期", "披露日期", "鍏憡鏃ユ湡", "鎶湶鏃ユ湡")
+    )
+
+
+def _notice_text(row: pd.Series, columns: tuple[str, ...]) -> str:
+    selected = ""
+    for value in _announcement_values(row, columns):
+        if not isinstance(value, str) or not value.replace("\u3000", " ").isprintable():
+            return ""
+        if selected and selected != value:
+            return ""
+        selected = value
     return selected
 
 
@@ -555,16 +586,38 @@ def _collect_announcements(instrument, curr_date: str) -> list[SourceResult]:
             "announcement",
         )
         records = []
+        rejected = False
         for _, row in frame.head(20).iterrows():
-            title = _first_present(row, ("title", "公告标题", "标题", "鍏憡鏍囬", "鏍囬"))
-            date = _first_present(row, ("date", "公告时间", "公告日期", "鍏憡鏃堕棿", "鍏憡鏃ユ湡"))
-            if title and any(token in title for token in important):
-                records.append(f"date={date}; title={title}")
+            code = _notice_text(row, ("代码", "code", "证券代码", "股票代码", "stock_code"))
+            title = _notice_text(row, ("title", "公告标题", "标题", "鍏憡鏍囬", "鏍囬")).strip()
+            published = _announcement_row_date(
+                row, ("date", "公告时间", "公告日期", "披露日期", "鍏憡鏃堕棿", "鍏憡鏃ユ湡", "鎶湶鏃ユ湡")
+            )
+            if (
+                code != instrument.akshare_code
+                or not re.fullmatch(r"[0-9]{6}", code)
+                or not any(char.isalnum() for char in title)
+                or title.casefold() in {
+                    "nan", "nat", "none", "null", "na", "n/a", "<na>", "unknown", "未知", "无", "暂无", "暂无数据",
+                }
+                or published is None
+                or not begin_dt.date() <= published[1] <= end_dt.date()
+            ):
+                rejected = True
+                continue
+            if any(token in title for token in important):
+                records.append(f"date={published[0]}; title={title}")
             if len(records) >= 8:
                 break
-        if not records:
-            records = ["no high-priority company announcements found in the lookback window"]
-        results.append(SourceResult("stock_individual_notice_report", "ok", curr_date, tuple(records)))
+        if not records and rejected:
+            results.append(SourceResult(
+                "stock_individual_notice_report", "unavailable", None,
+                error="cannot establish announcement coverage in the requested window",
+            ))
+        else:
+            if not records:
+                records = ["no high-priority company announcements found in the lookback window"]
+            results.append(SourceResult("stock_individual_notice_report", "ok", curr_date, tuple(records)))
 
     frame, error = _call_source(
         "stock_zh_a_disclosure_report_cninfo",
@@ -651,14 +704,122 @@ def _sector_flow_result(frame: pd.DataFrame, terms: list[str], curr_date: str) -
     return SourceResult(source, "ok", curr_date, tuple(records))
 
 
-def _collect_industry_policy(instrument, curr_date: str) -> list[SourceResult]:
+@dataclass
+class _IndustryClock:
+    day: str
+    latest: datetime | None = None
+    valid: bool = True
+
+    def check(self) -> bool:
+        if not self.valid:
+            return False
+        try:
+            now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        except KeyError:
+            self.valid = False
+            return False
+        if now.date().isoformat() != self.day or (self.latest is not None and now < self.latest):
+            self.valid = False
+            return False
+        self.latest = now
+        return True
+
+
+def _industry_digest(path: Path, payload: str) -> str:
+    # Bind the entire envelope to the versioned cache key. Not authentication.
+    return hashlib.sha256(f"{path.name}\0{payload}".encode()).hexdigest()
+
+
+def _industry_cached(path: Path, raw: str, clock: _IndustryClock) -> str | None:
+    digest, _, payload = raw.partition("\n")
+    if digest != _industry_digest(path, payload):
+        return None
+    try:
+        data = json.loads(payload)
+        if not isinstance(data, list) or len(data) != 3:
+            return None
+        stamp, text, fallback = data
+        if not isinstance(text, str) or not isinstance(fallback, str) or not fallback:
+            return None
+        if stamp is None:
+            return fallback
+        observed = datetime.fromisoformat(stamp)
+        if observed.utcoffset() != timedelta(hours=8) or observed.date().isoformat() != clock.day:
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not clock.check() or observed > clock.latest:
+        return fallback
+    if clock.latest - observed > timedelta(seconds=CACHE_TTL_SECONDS):
+        return None
+    return text
+
+
+def _industry_term(value: str) -> bool:
+    return (
+        value.replace("\u3000", " ").isprintable()
+        and any(c.isalnum() for c in value)
+        and value.casefold() not in {
+            "nan", "nat", "none", "null", "na", "n/a", "<na>", "unknown", "未知", "无", "暂无", "暂无数据",
+        }
+    )
+
+
+def _headline_field(row: pd.Series, names: tuple[str, ...]) -> str | None:
+    for value in _announcement_values(row, names):
+        if not isinstance(value, str) or not value.replace("\u3000", " ").isprintable():
+            return None
+        if value.strip():
+            return value.strip()
+    return ""
+
+
+def _headline_time(value, observed: datetime) -> str | None:
+    # This feed has no proven default timezone. Never localize a naive value.
+    if not isinstance(value, str) or value.endswith("-00:00") or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+        r"(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))", value,
+    ):
+        return None
+    try:
+        local = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(observed.tzinfo)
+    except (ValueError, OverflowError):
+        return None
+    return local.isoformat() if local.date() == observed.date() and local <= observed else None
+
+
+def _industry_unavailable() -> list[SourceResult]:
+    return [
+        SourceResult("stock_individual_info_em", "unavailable", None, error="today-only profile"),
+        SourceResult("stock_sector_fund_flow_rank", "unavailable", None, error="today-only sector data"),
+        SourceResult("stock_info_global_em", "unavailable", None, error="today-only headlines"),
+    ]
+
+
+def _collect_industry_policy(
+    instrument, curr_date: str, *, clock: _IndustryClock | None = None,
+) -> list[SourceResult]:
+    clock = clock or _IndustryClock(curr_date)
+
+    def call_today(source, fn):
+        def guarded():
+            if not clock.check():
+                raise ValueError("today-only industry data")
+            return fn()
+
+        return _call_source(source, guarded)
+
+    if not clock.check():
+        return _industry_unavailable()
     results: list[SourceResult] = []
     profile_terms: list[str] = []
 
-    frame, error = _call_source(
+    frame, error = call_today(
         "stock_individual_info_em",
         lambda: ak.stock_individual_info_em(symbol=instrument.akshare_code),
     )
+    if not clock.check():
+        return _industry_unavailable()
     if error:
         results.append(error)
     else:
@@ -673,6 +834,8 @@ def _collect_industry_policy(instrument, curr_date: str) -> list[SourceResult]:
                 ("concept", "concepts", "概念", "所属概念", "概念板块"),
             )
         )
+        industry = industry if _industry_term(industry) else ""
+        concepts = [value for value in concepts if _industry_term(value)]
         profile_terms = [term for term in [industry, *concepts] if term]
         records = []
         if industry:
@@ -686,46 +849,50 @@ def _collect_industry_policy(instrument, curr_date: str) -> list[SourceResult]:
                 f"stock_code={instrument.akshare_code}; no industry/concept fields returned"
             ]
         results.append(SourceResult("stock_individual_info_em", "ok", curr_date, tuple(records)))
-    has_profile_terms = bool(profile_terms)
 
-    frame, error = _call_source(
+    frame, error = call_today(
         "stock_sector_fund_flow_rank",
         lambda: _fetch_today_sector_flow(curr_date),
     )
+    if not clock.check():
+        return _industry_unavailable()
     if error:
         results.append(error)
     else:
         results.append(_sector_flow_result(frame, profile_terms, curr_date))
 
-    frame, error = _call_source("stock_info_global_em", lambda: ak.stock_info_global_em())
+    source = "stock_info_global_em"
+    if not profile_terms:
+        results.append(SourceResult(source, "unavailable", None, error="no industry/concept terms"))
+        return results
+
+    if not clock.check():
+        return _industry_unavailable()
+    observed = clock.latest
+    frame, error = call_today(source, lambda: ak.stock_info_global_em())
+    if not clock.check():
+        return _industry_unavailable()
     if error:
         results.append(error)
     else:
         records = []
-        if has_profile_terms:
-            for _, row in frame.head(30).iterrows():
-                title = _first_present(row, ("title", "标题", "新闻标题", "鏍囬", "鏂伴椈鏍囬"))
-                if not _matches_any_term(title, profile_terms):
-                    continue
-                records.append(
-                    "title={title}; source={source}".format(
-                        title=title,
-                        source=_first_present(row, ("source", "来源", "文章来源", "鏉ユ簮", "鏂囩珷鏉ユ簮")),
-                    )
-                )
-                if len(records) >= 3:
-                    break
-        if not records:
-            if has_profile_terms:
-                records = [
-                    "no policy/industry headline matched ticker industry/concepts: "
-                    + ", ".join(profile_terms[:5])
-                ]
-            else:
-                records = [
-                    "no ticker-specific industry/concept fields available to filter policy headlines"
-                ]
-        results.append(SourceResult("stock_info_global_em", "ok", curr_date, tuple(records)))
+        for _, row in frame.head(30).iterrows():
+            stamp = _headline_time(row.get("发布时间"), observed)
+            if not stamp:
+                continue
+            title = _headline_field(row, ("title", "标题", "新闻标题", "鏍囬", "鏂伴椈鏍囬"))
+            if not title or not _industry_term(title) or not any(term.lower() in title.lower() for term in profile_terms):
+                continue
+            outlet = _headline_field(row, ("source", "来源", "文章来源", "鏉ユ簮", "鏂囩珷鏉ユ簮"))
+            if outlet is None or (outlet and not _industry_term(outlet)):
+                continue
+            records.append(f"industry keyword match; published_at={stamp}; title={title}; source={outlet}")
+            if len(records) >= 3:
+                break
+        if records:
+            results.append(SourceResult(source, "ok", curr_date, tuple(records)))
+        else:
+            results.append(SourceResult(source, "unavailable", None, error="no dated industry match"))
 
     return results
 
@@ -750,10 +917,16 @@ def get_china_a_enhancements_for_categories(
 
     if CATEGORY_ANNOUNCEMENTS in allowed:
         _announcement_window(curr_date)
-    cache_path = _cache_path(ticker, curr_date, preset, allowed)
-    cached = _read_cache(cache_path)
+    clock = _IndustryClock(curr_date) if CATEGORY_INDUSTRY_POLICY in allowed else None
+    today = clock.check() if clock else False
+    cache_path = _cache_path(ticker, curr_date, preset, allowed, industry_today=today)
+    cached = _read_cache(cache_path, clock=clock) if clock else _read_cache(cache_path)
     if cached is not None:
-        return cached
+        if clock is None:
+            return cached
+        projection = _industry_cached(cache_path, cached, clock)
+        if projection is not None:
+            return projection
 
     sections: list[SnapshotSection] = []
 
@@ -770,16 +943,34 @@ def get_china_a_enhancements_for_categories(
         add_section("Fund flow and trading activity", _collect_flow_sentiment(instrument, curr_date))
     if CATEGORY_ANNOUNCEMENTS in allowed:
         add_section("Announcements and disclosures", _collect_announcements(instrument, curr_date))
-    if CATEGORY_INDUSTRY_POLICY in allowed:
-        add_section(
-            "Industry, sector, and policy context",
-            _collect_industry_policy(instrument, curr_date),
-        )
+    if clock is not None:
+        title = "Industry, sector, and keyword-matched headlines"
+        add_section(title, _collect_industry_policy(instrument, curr_date, clock=clock))
 
-    text = _format_snapshot(instrument.yahoo_symbol, curr_date, preset, sections)
-    if text and _should_cache_snapshot(sections):
-        _write_cache(cache_path, text)
-    return text
+    def render() -> str:
+        return _format_snapshot(instrument.yahoo_symbol, curr_date, preset, sections)
+
+    text = render()
+    cacheable = bool(text) and _should_cache_snapshot(sections)
+    if clock is None:
+        if cacheable:
+            _write_cache(cache_path, text)
+        return text
+
+    # Industry is last. Render the other sections unchanged, without fetching again.
+    fallback = text
+    if today:
+        clock.check()
+        sections.pop()
+        add_section(title, _industry_unavailable())
+        fallback = render()
+        if not clock.check():
+            return fallback
+    if cacheable:
+        stamp = clock.latest.isoformat() if today else None
+        payload = json.dumps([stamp, text if today else "", fallback], ensure_ascii=False)
+        _write_cache(cache_path, _industry_digest(cache_path, payload) + "\n" + payload)
+    return text if today and clock.check() else fallback
 
 
 def get_china_a_enhancements(ticker: str, curr_date: str, preset: str) -> str:
