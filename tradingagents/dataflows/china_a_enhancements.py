@@ -881,10 +881,10 @@ def _collect_industry_policy(
             if not stamp:
                 continue
             title = _headline_field(row, ("title", "标题", "新闻标题", "鏍囬", "鏂伴椈鏍囬"))
-            if not title or not any(term.lower() in title.lower() for term in profile_terms):
+            if not title or not _industry_term(title) or not any(term.lower() in title.lower() for term in profile_terms):
                 continue
             outlet = _headline_field(row, ("source", "来源", "文章来源", "鏉ユ簮", "鏂囩珷鏉ユ簮"))
-            if outlet is None:
+            if outlet is None or (outlet and not _industry_term(outlet)):
                 continue
             records.append(f"industry keyword match; published_at={stamp}; title={title}; source={outlet}")
             if len(records) >= 3:
