@@ -29,6 +29,7 @@ Select the single most-specific role for each assignment from `.codex/agents/*.t
 - Readers may analyze a stable revision in parallel using `git show`, read-only GitHub content or a frozen diff, and return text suggestions or test plans. Never edit, run tests or workloads, invoke mutating tools, update generated state, caches or indexes, or trigger external side effects in a read-only role.
 - The coordinator plans tests and publication across all windows, including jobs triggered by pushes and PRs. Only the designated writer may launch tests, modify Git state, push, update PRs or publish releases within the authorized scope. Serialize conflicting access to shared caches, databases, outputs, branches and publication targets, even across worktrees. All data, network, paid access, budget, diagnostic and authorization limits still apply across agents.
 - After the required checks and reviews pass, the authorized writer should commit and push only the stage's changes. Skip empty commits.
+- Review the staged diff before committing. Before pushing, verify the intended remote, branch and all outgoing changes. After pushing, verify that the remote branch tip matches the intended commit.
 
 ### Worktree exceptions and closeout
 
