@@ -335,7 +335,7 @@ def _source_ref(
     tool_call = tool_calls_by_id.get(str(tool_call_id))
     if tool_call is None or tool_call.get("name") != tool_name:
         return None
-    args = tool_call.get("args") or {}
+    args = tool_call.get("args")
     if not isinstance(args, Mapping):
         return None
     called_ticker = args.get("ticker", args.get("symbol"))
