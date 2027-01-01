@@ -451,11 +451,11 @@ class Session:
             return result.value
 
 
-def identity(config, ticker, instant, session=None, token=None):
+def _identity_projection(store, ticker, instant, session=None, token=None):
     from tradingagents.dataflows import bank_identity_snapshot as ids
 
-    path = local_path(Path(config["personal_store"]) / "identity" / (ticker + ".json"))
     query = ids.exact_query(ticker)
+    path = local_path(Path(store) / "identity" / (ticker + ".json"))
 
     def project(response, stamp):
         obs = ids.parse_exact_response(response, query, stamp, equity=True)
@@ -478,7 +478,7 @@ def identity(config, ticker, instant, session=None, token=None):
                 }
             ],
         }
-        return ids.json_bytes(registry), datetime.strptime(row["list_date"], "%Y%m%d").date()
+        return ids.json_bytes(registry), row, obs
 
     document = None
     if path.exists():
@@ -487,13 +487,13 @@ def identity(config, ticker, instant, session=None, token=None):
         if stamp > instant or digest_bytes(ids.json_bytes(record["response"])) != record["digest"]:
             raise PreparationError("personal_identity_unverified")
         if instant - stamp < timedelta(days=1):
-            document, listed = project(record["response"], stamp)
+            document, row, obs = project(record["response"], stamp)
     if document is None:
         if session is None:
             return None
         response = session.query(token, "stock_basic", query["params"], query["fields"])
         stamp = now()
-        document, listed = project(response, stamp)
+        document, row, obs = project(response, stamp)
         # Store only verified fields, never server messages, echoed tokens or extra metadata.
         safe = {
             "code": 0,
@@ -519,10 +519,43 @@ def identity(config, ticker, instant, session=None, token=None):
         write_local(pin, document)
     if not pin.is_file() or ids.read_bound(pin, digest, maximum=16384) != document:
         raise PreparationError("personal_identity_pin_missing")
+    return pin, digest, row, obs
+
+
+def identity(config, ticker, instant, session=None, token=None):
+    projection = _identity_projection(config["personal_store"], ticker, instant, session, token)
+    if projection is None:
+        return None
+    pin, digest, row, _ = projection
     config.update(
         instrument_identity_registry_path=str(pin), instrument_identity_registry_sha256=digest
     )
-    return listed
+    return datetime.strptime(row["list_date"], "%Y%m%d").date()
+
+
+def personal_statement_revision(identity, store):
+    """Bind the personal raw cache to verified content, keeping time in the evidence."""
+    from tradingagents.dataflows import bank_identity_snapshot as ids
+
+    # No session: missing or expired proof cannot initiate a refresh or write a pin.
+    projection = _identity_projection(store, identity.symbol, now())
+    if projection is None:
+        raise PreparationError("personal_statement_identity_unverified")
+    _, digest, row, obs = projection
+    proof = identity.provenance
+    if (
+        proof is None
+        or proof.artifact_sha256 != digest
+        or proof.provider != "Tushare CURRENT stock_basic"
+        or proof.source_ref != "stock-basic:" + digest_bytes(ids.json_bytes(obs))
+        or proof.retrieved_at != obs["partition"]["checked_at"]
+        or identity.venue != {"SSE": "XSHG", "SZSE": "XSHE"}[row["exchange"]]
+        or identity.instrument_kind.value != "equity"
+        or identity.currency != row["curr_type"]
+    ):
+        raise PreparationError("personal_statement_identity_unverified")
+    material = {"query": obs["query"], "row": row, "provider": proof.provider}
+    return "personal-stock-basic-v1:" + digest_bytes(ids.json_bytes(material))
 
 
 def frame(response, fields, *, finance=False):
@@ -707,12 +740,14 @@ def prepare_statements(config, ticker, day, token, session):
         StatementCacheScope,
         _gaps,
     )
-    from tradingagents.dataflows.current_tushare_statements import NORMALIZER_VERSION
+    from tradingagents.dataflows.current_tushare_statements import (
+        NORMALIZER_VERSION,
+        statement_identity_revision,
+    )
     from tradingagents.dataflows.financial_contracts import FinancialStatementType
-    from tradingagents.dataflows.provider_subrequests import ProviderSubrequestInstrumentIdentity
 
     ident = _financial_identity(config, ticker, None)
-    revision = ProviderSubrequestInstrumentIdentity.from_authoritative(ident).identity_revision
+    revision = statement_identity_revision(ident, config.get("personal_store"))
     cache = CurrentStatementCache(
         Path(config["data_cache_dir"]) / "current-financial-statements.sqlite3",
         max_age=timedelta(seconds=config["tushare_financial_cache_max_age_seconds"]),
