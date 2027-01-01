@@ -214,10 +214,10 @@ def test_corrected_announcement_cache_reuses_without_extra_calls(monkeypatch, tm
 
 @pytest.mark.parametrize("category,policy", [
     ("flow_sentiment", {"individual_fund_flow_projection": "percent-only-v1"}),
-    ("industry_policy", {"industry_projection": "timed-v1", "industry_today": False}),
+    ("industry_policy", {"industry_projection": "timed-v2", "industry_today": False}),
 ])
 def test_non_announcement_cache_uses_its_own_policy(tmp_path, category, policy, monkeypatch):
-    monkeypatch.setattr(enh, "_industry_today", lambda _: False)
+    monkeypatch.setattr(enh._IndustryClock, "check", lambda self: False)
     set_config({"data_cache_dir": str(tmp_path)})
     identity = {"ticker": "600895.SS", "curr_date": AS_OF, "preset": category,
                 "categories": [category], **policy}
