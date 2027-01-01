@@ -348,6 +348,7 @@ def _news_cli(monkeypatch, output, *, replay=None, mode=None):
     from scripts import diagnose_public_news as cli
 
     args = ["diagnose_public_news.py", "--output", str(output),
+            "--ticker", "600895.SH", "--transport", "direct",
             "--start", "2026-10-05", "--end", "2026-10-12"]
     args += ["--replay", str(replay)] if replay else ["--authorize-one-public-get-and-save"]
     if mode is not None:
@@ -465,32 +466,6 @@ def test_cli_modes_reject_replay_tampering(tmp_path, monkeypatch, mode, projecti
     assert code == 1
     assert result["acceptance"]["goals"] == {"original-text": False, "news-content": False}
     assert result["checks"]["replay"]["status"] == "failed"
-
-
-@pytest.mark.parametrize("mode", [None, "original-text", "news-content"])
-@pytest.mark.parametrize("phase", ["capture", "replay"])
-def test_cli_legacy_exact_success_without_full_frame_cannot_pass_content_goal(tmp_path, monkeypatch, mode, phase):
-    from curl_cffi import requests
-
-    from tradingagents import news_diagnostic as diagnostic
-
-    def no_digest(frame):
-        raise ValueError("synthetic missing frame evidence")
-
-    monkeypatch.setattr(requests, "get", synthetic_get())
-    source = None
-    with monkeypatch.context() as patch:
-        patch.setattr(diagnostic, "_sdk_frame_digest", no_digest)
-        if phase == "replay":
-            source = tmp_path / "input"
-            source.mkdir()
-            diagnostic.capture(source, get=synthetic_get(), start="2026-10-05", end="2026-10-12")
-        else:
-            code, result = _news_cli(monkeypatch, tmp_path / "output", mode=mode)
-    if phase == "replay":
-        code, result = _news_cli(monkeypatch, tmp_path / "output", replay=source, mode=mode)
-    assert code == (1 if mode == "news-content" else 0)
-    assert result["acceptance"]["goals"] == {"original-text": True, "news-content": False}
 
 
 def test_cli_invalid_acceptance_mode_fails_before_output_or_transport(tmp_path, monkeypatch):

@@ -1,6 +1,7 @@
 import hashlib
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -451,6 +452,73 @@ def test_cli_missing_adapter_digest_preserves_only_original_goal(verified_captur
     del verified_capture["adapter_frame_sha256"]
     assert _acceptance(verified_capture, "original-text")["passed"]
     assert not _acceptance(verified_capture, "news-content")["passed"]
+
+
+@pytest.mark.parametrize("mode", [None, "original-text", "news-content"])
+def test_cli_adapter_digest_failure_keeps_original_capture_but_blocks_replay(
+    tmp_path, monkeypatch, bounded_page, mode,
+):
+    from curl_cffi import requests as curl_requests
+
+    from tests.test_news_diagnostic import _news_cli
+
+    page, bodies = bounded_page
+    synthetic = page("600895", dates=("2026-10-01 12:00:00", "2026-10-10 12:00:00", "invalid-date"))
+    close = Mock()
+
+    def get(*args, **kwargs):
+        response = synthetic(*args, **kwargs)
+        response.close = close
+        return response
+
+    transport = Mock(side_effect=get)
+    monkeypatch.setattr(curl_requests, "get", transport)
+    source = tmp_path / "source"
+    digest = Mock(side_effect=ValueError("synthetic missing frame evidence"))
+    with monkeypatch.context() as patch:
+        patch.setattr(diagnostic, "_frame_digest", digest)
+        code, capture = _news_cli(monkeypatch, source, mode=mode)
+
+    digest.assert_called_once()
+    assert digest.call_args.args[0]["发布时间"].tolist() == ["2026-10-10 12:00:00"]
+    assert json.loads((source / "reservation.json").read_bytes())["physical_request_limit"] == 1
+    assert capture["checks"]["parser"]["status"] == capture["checks"]["adapter"]["status"] == "passed"
+    assert capture["request_count"] == capture["selection"]["accepted_count"] == 1
+    assert capture["selection"]["coverage"] == "unknown"
+    assert capture["qualification_authority"] is False
+    assert capture["capture_passed"] is capture["body_saved"] is True
+    assert capture["projection_saved"] is False
+    assert not (source / "public-projection.txt").exists()
+    assert capture["adapter_frame_sha256"] is None
+    assert code == (1 if mode == "news-content" else 0)
+    assert capture["acceptance"]["mode"] == (mode or "original-text")
+    assert capture["acceptance"]["goals"] == {"original-text": True, "news-content": False}
+    assert capture["acceptance"]["content_source_passed"] is False
+    receipt = (source / "capture.json").read_bytes()
+    assert json.loads(receipt)["adapter_frame_sha256"] is None
+    assert (source / "public-response.bin").read_bytes() == bodies[0]
+    assert capture["saved_body_sha256"] == capture["response_sha256"] == hashlib.sha256(bodies[0]).hexdigest()
+
+    # Recomputing a digest cannot supply the missing evidence from capture.
+    output = tmp_path / "replay"
+    code, replay = _news_cli(monkeypatch, output, replay=source, mode=mode)
+    transport.assert_called_once()
+    close.assert_called_once_with()
+    assert code == 1
+    assert json.loads((output / "reservation.json").read_bytes())["physical_request_limit"] == 0
+    assert replay["checks"]["network"]["reason"] == "offline_fixture"
+    assert replay["checks"]["production"]["status"] == "passed"
+    assert replay["same_source_bindings"] and replay["same_artifact_sha256"]
+    assert replay["adapter_frame_sha256"] and not replay["same_adapter_frame_sha256"]
+    assert replay["checks"]["replay"]["reason"] == "adapter_frame_sha256_mismatch"
+    assert replay["acceptance_passed"] is False
+    assert replay["acceptance"]["mode"] == (mode or "original-text")
+    assert replay["acceptance"]["goals"] == {"original-text": False, "news-content": False}
+    assert replay["acceptance"]["content_source_passed"] is False
+    assert (source / "capture.json").read_bytes() == receipt
+    assert (source / "public-response.bin").read_bytes() == bodies[0]
+    assert not (output / "public-response.bin").exists()
+    assert not (output / "public-projection.txt").exists()
 
 
 def test_cli_metadata_only_cannot_supply_news_content(tmp_path, bounded_page):
