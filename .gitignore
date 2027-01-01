@@ -244,3 +244,6 @@ reports/
 # Exact historical qualification inputs remain local.
 /tests/fixtures/policy_owner_admission_v2/role-proposal.json
 /.scratch/mainland-qualified-routing-composition-factory/temporal-fresh-acquisition-policy-research-20260825.md
+
+/.scratch/**/data/cache/
+/.scratch/**/data/market_history/
