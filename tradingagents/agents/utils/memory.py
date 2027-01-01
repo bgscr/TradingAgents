@@ -329,7 +329,7 @@ class TradingMemoryLog:
     # --- Explicit archive. No automatic consumers, migration or writer takeover. ---
 
     def _archive_target(self, legacy, requested) -> Path:
-        from tradingagents.default_config import DEFAULT_CONFIG, _DEFAULT_MEMORY_LOG_PATH
+        from tradingagents.default_config import _DEFAULT_MEMORY_LOG_PATH, DEFAULT_CONFIG
 
         if (
             not isinstance(legacy, (str, Path)) or not str(legacy).strip()
