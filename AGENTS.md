@@ -18,18 +18,20 @@ Preserve reviewed snapshots, historical evidence, sealed inventories and packets
 
 ## Delegation and review
 
+Use Astra 6.3 (`gpt-6.3-astra`) with at least `high` reasoning effort. Keep the independent reviewer at `xhigh`. Choose Fast mode case by case; never lower review or execution requirements for speed. Verify the effective model and effort before delegation, and report mismatches rather than assigning affected work under unverified settings.
+
 Only the primary agent delegates. Each primary session may run **up to 16 concurrent subagents**, counting any writing subagent and excluding the primary. Use only as many as independent tasks warrant, subject to the effective client and session limits. Subagents never spawn subagents. The primary retains synthesis, conflict resolution and final communication.
 
 Select the single most-specific role for each assignment from `.codex/agents/*.toml`. Verify the loaded role and effective permissions in the actual session, including configuration in any separate worktree or external directory. Identify the shared worktree, scope, limits and evidence paths for each delegate. Model and effort choices do not change execution or review requirements.
 
 ### Shared worktree and write access
 
-- **Share the existing project worktree across all windows by default.** Never create worktrees, extra clones, separate repositories or per-agent branches just to run agents in parallel. Subagents must not create their own workspaces or branches. Existing remote topic branches and explicitly authorized PR branches need no extra local worktree.
+- **Share the original project checkout on `main` across all windows by default.** Never create worktrees, extra clones, separate repositories or per-agent branches just to run agents in parallel. Subagents must not create their own workspaces or branches. Existing remote topic branches and explicitly authorized PR branches need no extra local worktree.
 - All windows sharing a worktree must agree on one coordinating primary and **at most one active writer**. The coordinator names the writer and scope. When a primary writes, no subagent may write. Everyone else stays read-only, even for different files. Before naming a successor, confirm the writer has stopped and reconcile outstanding changes against the current HEAD and diff. If ownership is unclear, pause writes.
 - Readers may analyze a stable revision in parallel using `git show`, read-only GitHub content or a frozen diff, and return text suggestions or test plans. Never edit, run tests or workloads, invoke mutating tools, update generated state, caches or indexes, or trigger external side effects in a read-only role.
 - The coordinator plans tests and publication across all windows, including jobs triggered by pushes and PRs. Only the designated writer may launch tests, modify Git state, push, update PRs or publish releases within the authorized scope. Serialize conflicting access to shared caches, databases, outputs, branches and publication targets, even across worktrees. All data, network, paid access, budget, diagnostic and authorization limits still apply across agents.
 - After the required checks and reviews pass, the authorized writer should commit and push only the stage's changes. Skip empty commits.
-- Review the staged diff before committing. Before pushing, verify the intended remote, branch and all outgoing changes. After pushing, verify that the remote branch tip matches the intended commit.
+- Review the staged diff before committing. Before pushing, verify the intended remote, branch and all outgoing changes. After pushing, verify that the remote branch tip matches the intended commit. Rule-only publication requires separate explicit user authorization.
 
 ### Worktree exceptions and closeout
 
