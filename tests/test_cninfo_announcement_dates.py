@@ -160,10 +160,11 @@ def test_basic_still_performs_no_announcement_work(monkeypatch, tmp_path):
     assert enh.get_china_a_enhancements("600895.SS", AS_OF, "basic") == ""
 
 
-def test_old_announcement_cache_is_preserved_but_not_reused(monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy_policy", [{}, {"announcement_date_policy": "cninfo-dates-v1"}])
+def test_old_announcement_cache_is_preserved_but_not_reused(monkeypatch, tmp_path, legacy_policy):
     set_config({"data_cache_dir": str(tmp_path)})
     legacy = {"ticker": "600895.SS", "curr_date": AS_OF, "preset": "announcements",
-              "categories": ["announcements"]}
+              "categories": ["announcements"], **legacy_policy}
     digest = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()[:16]
     old = tmp_path / "china_a_enhancements" / f"{digest}.md"
     old.parent.mkdir()
