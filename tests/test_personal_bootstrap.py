@@ -235,6 +235,140 @@ def test_cold_then_cached_same_account(tmp_path, monkeypatch, symbol):
     assert fresh.counts == {} and len(feed.calls) == 8
 
 
+@pytest.fixture
+def statement_case(tmp_path, monkeypatch):
+    ticker = "600895.SS"
+    feed = feed_for(monkeypatch, ticker)
+    cfg = cold.profile(
+        {
+            "tushare_calls_per_minute": 20,
+            "tushare_operator_safety_ceiling_calls_per_minute": 20,
+            "tushare_financial_force_refresh": False,
+            "tushare_financial_cache_max_age_seconds": 86400,
+            "statement_single_exchange": True,
+        },
+        tmp_path,
+        {"TUSHARE_TOKEN": "synthetic-example"},
+    )
+
+    class Session:
+        listed = "20100101"
+
+        def query(self, token, endpoint, params, fields):
+            response = feed.post(token, endpoint, params, fields, lambda: 1, lambda: None)
+            if endpoint == "stock_basic":
+                data = response["data"]
+                data["items"][0][data["fields"].index("list_date")] = self.listed
+            return response
+
+    session = Session()
+    cold.identity(cfg, ticker, feed.instant, session, "synthetic-example")
+    return cfg, ticker, feed, session
+
+
+def test_statement_identity_requires_current_matching_proof(statement_case):
+    from tradingagents.budget_readiness import _financial_identity
+    from tradingagents.dataflows.current_tushare_statements import statement_identity_revision
+    from tradingagents.dataflows.provider_subrequests import ProviderSubrequestInstrumentIdentity
+
+    cfg, ticker, feed, session = statement_case
+    start = feed.instant
+    store = cfg["personal_store"]
+    original = _financial_identity(cfg, ticker, None)
+    generic = ProviderSubrequestInstrumentIdentity.from_authoritative(original).identity_revision
+    assert statement_identity_revision(original, None) == generic
+    stable = statement_identity_revision(original, store)
+    assert stable.startswith("personal-stock-basic-v1:")
+    feed.instant = start - timedelta(seconds=1)
+    with pytest.raises(cold.PreparationError, match="personal_identity_unverified"):
+        statement_identity_revision(original, store)
+    feed.instant = start + timedelta(days=1)
+    with pytest.raises(cold.PreparationError, match="personal_statement_identity_unverified"):
+        statement_identity_revision(original, store)
+    assert feed.calls == ["stock_basic"]
+
+    cold.identity(cfg, ticker, feed.instant, session, "synthetic-example")
+    renewed = _financial_identity(cfg, ticker, None)
+    assert statement_identity_revision(renewed, None) != generic
+    assert statement_identity_revision(renewed, store) == stable
+    with pytest.raises(cold.PreparationError, match="personal_statement_identity_unverified"):
+        statement_identity_revision(original, store)
+
+    session.listed = "20110101"
+    feed.instant += timedelta(days=1)
+    cold.identity(cfg, ticker, feed.instant, session, "synthetic-example")
+    changed = _financial_identity(cfg, ticker, None)
+    assert statement_identity_revision(changed, store) != stable
+
+
+def test_statement_scope_across_preparation_preflight_and_runtime(statement_case, monkeypatch):
+    from types import SimpleNamespace
+
+    from tradingagents import budget_readiness as ready
+    from tradingagents.dataflows import current_tushare_statements as current
+
+    cfg, ticker, feed, session = statement_case
+    start = feed.instant
+    day = start.date()
+    feed.instant += timedelta(minutes=1)
+    checked_at = feed.instant
+
+    # Seed the old provenance-based scope. The first personal read must miss it.
+    legacy = dict(cfg)
+    del legacy["personal_store"]
+    cold.prepare_statements(legacy, ticker, day, "synthetic-example", session)
+    cold.prepare_statements(cfg, ticker, day, "synthetic-example", session)
+    assert feed.calls == ["stock_basic", *cold.FINANCE, *cold.FINANCE]
+
+    feed.instant = start + timedelta(days=1, seconds=5)
+    cold.identity(cfg, ticker, feed.instant, session, "synthetic-example")
+    cold.prepare_statements(cfg, ticker, day, "synthetic-example", session)
+    assert feed.calls == ["stock_basic", *cold.FINANCE, *cold.FINANCE, "stock_basic"]
+    identity = ready._financial_identity(cfg, ticker, None)
+    issues, checks = [], []
+    ready._inspect_financial(cfg, ticker, day, identity, issues, checks)
+    assert not issues and len(checks) == 3
+
+    # Stop after a real read-only cache hit, before period selection or rendering.
+    class Hit(Exception):
+        pass
+
+    read = current.CurrentStatementCache.read_through
+
+    def observe(cache, **kwargs):
+        assert cache.read_only and kwargs["single_exchange"]
+        result = read(cache, **kwargs)
+        assert [chunk.checked_at for chunk in result.chunks] == [checked_at]
+        assert result.reused_ranges == ((kwargs["range_start"], day),)
+        raise Hit
+
+    monkeypatch.setattr(current.CurrentStatementCache, "read_through", observe)
+    runtime = current.CurrentTushareStatements(
+        instrument_identity=identity, config=cfg,
+        clock=lambda: feed.instant.astimezone(timezone.utc),
+    )
+    for tool in current.TOOL_ENDPOINTS:
+        with pytest.raises(Hit):
+            runtime(SimpleNamespace(tool_name=tool, as_of_date=day))
+
+    feed.instant = checked_at + timedelta(days=1)
+    issues, checks = [], []
+    ready._inspect_financial(cfg, ticker, day, identity, issues, checks)
+    assert [issue.reason for issue in issues] == ["stale"] * 3
+    assert not checks
+
+    from pathlib import Path
+
+    from tradingagents.analysis_budget import AnalysisBudgetStopped
+
+    feed.instant = start + timedelta(days=1, seconds=6)
+    pin = Path(cfg["instrument_identity_registry_path"])
+    pin.write_bytes(b"{}")
+    with pytest.raises(AnalysisBudgetStopped, match="financial_cache_unreadable"):
+        runtime(SimpleNamespace(tool_name="get_balance_sheet", as_of_date=day))
+    assert pin.read_bytes() == b"{}"
+
+
 def install_graph_boundary(monkeypatch, symbol, trace):
     """Exercise real evidence acquisition, graph selection and export; replace only remote I/O."""
     import json
