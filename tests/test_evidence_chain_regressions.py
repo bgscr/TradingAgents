@@ -241,6 +241,21 @@ def test_verified_snapshot_id_is_used_as_the_exact_market_source_ref():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "fields",
+    [{}, {"args": None}, {"args": False}, {"args": 0}, {"args": ""}, {"args": []}],
+)
+def test_source_catalog_rejects_missing_or_non_object_tool_args(fields):
+    call = {"name": "get_indicators", "id": "call-1", **fields}
+    result = ToolMessage(name=call["name"], tool_call_id=call["id"], content="RSI is 51.")
+    messages = [{"tool_calls": [call]}, result]
+
+    assert submission.allowed_source_refs(messages, "TEST", "2026-01-15") == ()
+    preview, _ = submission._collected_evidence_preview(messages, "TEST", "2026-01-15")
+    assert result.content not in preview
+
+
+@pytest.mark.unit
 def test_snapshot_history_rows_are_provenance_not_material_evidence():
     snapshot_id = f"snapshot:{'b' * 64}"
     messages = _tool_exchange(
