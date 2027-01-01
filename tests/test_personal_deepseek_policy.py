@@ -870,7 +870,6 @@ def test_personal_entry_deepseek_wire(
     from tradingagents import default_config
 
     monkeypatch.setattr(personal_full, "ROOT", tmp_path)
-    monkeypatch.setenv("TRADINGAGENTS_QUICK_THINK_LLM", quick)
     monkeypatch.setattr(
         default_config,
         "DEFAULT_CONFIG",
@@ -883,6 +882,7 @@ def test_personal_entry_deepseek_wire(
     )
     trace = tmp_path / "synthetic-transport.txt"
     requests = install_personal_deepseek_wire(monkeypatch, trace, scenario)
+    monkeypatch.setenv("TRADINGAGENTS_QUICK_THINK_LLM", quick)
     args = ["--ticker", "600895.SH", "--run", "--tushare-points", "2000"]
     code = personal_full.main(args if full else [*args, "--basic"])
     output = capsys.readouterr()
