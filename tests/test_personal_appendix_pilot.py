@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from tests import personal_appendix_pilot as pilot
+from tests.test_personal_media_replay import no_rating_audit
 from tradingagents.report_exports import publish_report_export
 from tradingagents.report_storage import ReportStore
 from tradingagents.terminal_contract import canonical_json_bytes
@@ -30,7 +31,9 @@ def core(tmp_path):
         "ticker": receipt["ticker"],
         "trade_date": receipt["exchange_session"],
     }
-    audit = {"run": run}
+    audit = {**no_rating_audit(), "run": run}
+    receipt.update(outcome="analysis_outcome", rating_status="no_rating",
+                   decision_coverage=audit["terminal"]["coverage"])
     audit_hash = pilot.digest(canonical_json_bytes(audit))
     identity = SimpleNamespace(run_id=run["run_id"], audit_digest=audit_hash)
     with ReportStore(folder / "report") as store:

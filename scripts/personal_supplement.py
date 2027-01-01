@@ -88,6 +88,65 @@ def discover(request, root):
     return candidate_ids(feed["candidates"]), digest(raw)
 
 
+def _valid_measure(measure):
+    if type(measure) is not dict or set(measure) != {"covered_count", "total_count", "ratio"}:
+        return False
+    covered, total, ratio = measure["covered_count"], measure["total_count"], measure["ratio"]
+    return (
+        type(covered) is int and type(total) is int and 0 <= covered <= total
+        and type(ratio) is float and 0.0 <= ratio <= 1.0
+        and abs(ratio - (covered / total if total else 0.0)) <= 1e-12
+    )
+
+
+def _terminal_matches(audit, receipt, encode):
+    # Archival replay must stay independent of the graph and its model dependencies.
+    terminal = audit.get("terminal")
+    if not (
+        audit.get("schema_version") == "4.0" and type(terminal) is dict
+        and terminal.get("contract_version") == "1.0"
+        and terminal.get("lifecycle_status") == receipt["status"]
+        and terminal.get("active_phase", False) is None
+        and terminal.get("operational_error_category", False) is None
+        and terminal.get("terminal_outcome_kind") == receipt.get("outcome")
+        and type(terminal.get("output_sha256")) is str
+        and re.fullmatch("[0-9a-f]{64}", terminal["output_sha256"])
+    ):
+        return False
+    coverage = terminal.get("coverage")
+    if not (
+        type(coverage) is dict
+        and set(coverage) == {"source_availability", "validated_facts", "decision_assertions"}
+        and all(_valid_measure(m) for m in coverage.values())
+        and encode(coverage) == encode(receipt.get("decision_coverage"))
+    ):
+        return False
+    decision = audit.get("trading_decision", False)
+    analysis = audit.get("analysis_outcome_contract", False)
+    integrity = terminal.get("evidence_integrity_status")
+    if receipt.get("outcome") == "trading_decision":
+        return (
+            receipt.get("rating_status") == "validated_decision"
+            and type(decision) is dict and analysis is None
+            and decision.get("rating") in ("Buy", "Overweight", "Hold", "Underweight", "Sell")
+            and type(decision.get("decision_id")) is str and bool(decision["decision_id"])
+            and terminal.get("trading_decision_id") == decision["decision_id"]
+            and terminal.get("analysis_outcome_sha256", False) is None
+            and integrity == decision.get("integrity_status") in ("decision_ready", "degraded")
+            and coverage["decision_assertions"]["ratio"] == 1.0
+        )
+    return (
+        receipt.get("outcome") == "analysis_outcome" and receipt.get("rating_status") == "no_rating"
+        and decision is None and type(analysis) is dict
+        and terminal.get("trading_decision_id", False) is None
+        and type(terminal.get("analysis_outcome_sha256")) is str
+        and re.fullmatch("[0-9a-f]{64}", terminal["analysis_outcome_sha256"]) is not None
+        and integrity == analysis.get("readiness") in ("insufficient", "conflicted")
+        and terminal["output_sha256"] == digest(encode(analysis))
+        and coverage["decision_assertions"]["covered_count"] == 0
+    )
+
+
 def core_binding(store, receipt, *, finite_json_only=False, check_time=_no_deadline):
     if finite_json_only:
         from tradingagents.dataflows.bank_identity_snapshot import (
@@ -101,7 +160,8 @@ def core_binding(store, receipt, *, finite_json_only=False, check_time=_no_deadl
         and receipt["status"] == "completed"
         and receipt["report_written"] is True
         and receipt["usage_final"] is True
-        and decode_json(_read(store, "status.json", 256 * 1024, check_time)) == receipt
+        and (sealed := decode_json(_read(store, "status.json", 256 * 1024, check_time))) == receipt
+        and canonical_json_bytes(sealed) == canonical_json_bytes(receipt)
     ):
         raise ValueError("unsealed_core")
     report = receipt["report_relative_path"]
@@ -124,6 +184,8 @@ def core_binding(store, receipt, *, finite_json_only=False, check_time=_no_deadl
         and checksum == manifest["files"]["complete_report.md"]
     ):
         raise ValueError("export_binding")
+    if not _terminal_matches(audit, receipt, canonical_json_bytes):
+        raise ValueError("terminal_binding")
     return {
         "personal_run_id": store.root.name,
         "run_id": manifest["run_id"],
