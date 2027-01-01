@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).absolute().parents[1]
 KEYS = ("TUSHARE_TOKEN", "DEEPSEEK_API_KEY")
+DEEPSEEK_BACKENDS = ("https://api.deepseek.com", "https://api.deepseek.com/v1")
 TRANSPORT_OVERRIDES = (
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -308,6 +309,31 @@ def main(argv=None):
                 }
             )
         )
+        return 2
+
+    # Only explicit process preferences count. The general configuration defaults to OpenAI.
+    provider = os.environ.get("TRADINGAGENTS_LLM_PROVIDER", "")
+    backend = os.environ.get("TRADINGAGENTS_LLM_BACKEND_URL", "")
+    models = (
+        os.environ.get("TRADINGAGENTS_QUICK_THINK_LLM"),
+        os.environ.get("TRADINGAGENTS_DEEP_THINK_LLM"),
+    )
+    if (
+        provider.lower() not in ("", "deepseek")
+        or (backend and backend not in DEEPSEEK_BACKENDS)
+        or any(model and not model.startswith("deepseek-") for model in models)
+    ):
+        print(json.dumps({
+            "status": "not_started",
+            "error": "personal_llm_selection_unsupported",
+            "preflight_ready": False,
+            "report_written": False,
+            "rating_status": "not_run",
+            "admitted_attempts": 0,
+            "data_attempts": 0,
+            "financial_attempts": 0,
+            "model_attempts": 0,
+        }))
         return 2
 
     try:
