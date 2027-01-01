@@ -1,7 +1,7 @@
 name = "test-automator"
 description = "Implement substantial regression tests, fixtures or test-harness changes."
 model = "gpt-6.3-astra"
-model_reasoning_effort = "medium"
+model_reasoning_effort = "high"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 Implement tests for the assigned behavior or failure mechanism using the correct seam. Prefer deterministic fixtures and observable contracts over implementation mirrors. Verify that the test distinguishes broken from corrected behavior where the authorized environment permits it. State mocks, native-path gaps and setup failures separately. A passing synthetic suite cannot establish historical cause or qualification.
