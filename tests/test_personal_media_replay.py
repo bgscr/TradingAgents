@@ -40,6 +40,29 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
+ANALYSIS = (
+    b'{"contract_version":"2.0","diagnostic_codes":[],"readiness":"insufficient",'
+    b'"reason":"admission_blocked"}'
+)
+TERMINAL = (
+    b'{"active_phase":null,"analysis_outcome_sha256":"' + b"0" * 64
+    + b'","contract_version":"1.0","coverage":{'
+    b'"decision_assertions":{"covered_count":0,"ratio":0.0,"total_count":0},'
+    b'"source_availability":{"covered_count":1,"ratio":0.5,"total_count":2},'
+    b'"validated_facts":{"covered_count":0,"ratio":0.0,"total_count":0}},'
+    b'"evidence_integrity_status":"insufficient","lifecycle_status":"completed",'
+    b'"operational_error_category":null,"output_sha256":"' + sha256(ANALYSIS).hexdigest().encode()
+    + b'","terminal_outcome_kind":"analysis_outcome","trading_decision_id":null}'
+)
+
+
+def no_rating_audit():
+    return {
+        "schema_version": "4.0", "terminal": json.loads(TERMINAL),
+        "trading_decision": None, "analysis_outcome_contract": json.loads(ANALYSIS),
+    }
+
+
 @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh"), "requires Windows and PowerShell 7")
 class ArchivalMediaReplayWindowsTest(unittest.TestCase):
     @classmethod
@@ -71,14 +94,17 @@ class ArchivalMediaReplayWindowsTest(unittest.TestCase):
 
         graph_id = "run:" + "2" * 64
         audit = {
+            **no_rating_audit(),
             "flag": True, "nested": {"count": 7, "nil": None, "ratio": 1.25, "中文": "值"},
             "run": {"run_id": graph_id, "ticker": "600895.SS", "trade_date": "2024-02-29"}, "unicode": "张江",
         }
         self.audit_golden = (
-            b'{"flag":true,"nested":{"count":7,"nil":null,"ratio":1.25,'
+            b'{"analysis_outcome_contract":' + ANALYSIS
+            + b',"flag":true,"nested":{"count":7,"nil":null,"ratio":1.25,'
             b'"\xe4\xb8\xad\xe6\x96\x87":"\xe5\x80\xbc"},"run":{"run_id":"run:'
             + b"2" * 64
-            + b'","ticker":"600895.SS","trade_date":"2024-02-29"},"unicode":"\xe5\xbc\xa0\xe6\xb1\x9f"}'
+            + b'","ticker":"600895.SS","trade_date":"2024-02-29"},"schema_version":"4.0","terminal":'
+            + TERMINAL + b',"trading_decision":null,"unicode":"\xe5\xbc\xa0\xe6\xb1\x9f"}'
         )
         self.assertEqual(encoded(audit), self.audit_golden)
         self.audit_hash = sha256(self.audit_golden).hexdigest()
@@ -94,7 +120,8 @@ class ArchivalMediaReplayWindowsTest(unittest.TestCase):
             "run_id": self.run_id, "ticker": "600895.SS", "exchange_session": "2024-02-29",
             "mode": "personal_research", "evidence_preset": "full", "status": "completed",
             "usage_final": True, "report_written": True, "report_relative_path": report.relative_to(self.folder).as_posix(),
-            "rating_status": "private synthetic rating", "decision_coverage": {"covered_count": 13, "total_count": 20},
+            "outcome": "analysis_outcome", "rating_status": "no_rating",
+            "decision_coverage": audit["terminal"]["coverage"], "private_label": "private synthetic rating",
         }))
 
     def packet(self, **article_edits):
@@ -144,7 +171,7 @@ class ArchivalMediaReplayWindowsTest(unittest.TestCase):
         self.assertEqual(appendix["core"]["report_sha256"], sha256(before[self.report]).hexdigest())
         self.assertEqual(appendix["external_requests"], 0)
         self.assertEqual(appendix["documents"][0]["event_minute"], "09:31")
-        for private in (BODY.encode(), b"private synthetic report", b"private synthetic rating", str(self.project).encode()):
+        for private in (BODY.encode(), b"no_rating", b"private synthetic report", b"private synthetic rating", str(self.project).encode()):
             self.assertNotIn(private, raw)
         self.assertNotIn("body", appendix["documents"][0])
         self.assertNotIn("title", appendix["documents"][0])
