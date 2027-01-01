@@ -441,7 +441,7 @@ def test_industry_policy_uses_ticker_specific_profile_fields(monkeypatch, tmp_pa
 
 
 @pytest.mark.unit
-def test_industry_policy_does_not_emit_generic_rows_when_profile_fails(monkeypatch, tmp_path):
+def test_industry_policy_does_not_emit_generic_rows_when_profile_fails(monkeypatch, tmp_path, industry_clock):
     import tradingagents.dataflows.config as config_module
     from tradingagents.dataflows import china_a_enhancements as enh
     from tradingagents.dataflows.config import set_config
@@ -481,7 +481,7 @@ def test_industry_policy_does_not_emit_generic_rows_when_profile_fails(monkeypat
 
 
 @pytest.mark.unit
-def test_industry_policy_does_not_emit_generic_rows_when_profile_has_no_fields(monkeypatch, tmp_path):
+def test_industry_policy_does_not_emit_generic_rows_when_profile_has_no_fields(monkeypatch, tmp_path, industry_clock):
     import tradingagents.dataflows.config as config_module
     from tradingagents.dataflows import china_a_enhancements as enh
     from tradingagents.dataflows.config import set_config
@@ -521,7 +521,7 @@ def test_industry_policy_does_not_emit_generic_rows_when_profile_has_no_fields(m
 
 
 @pytest.mark.unit
-def test_all_preset_preserves_source_lines_for_each_requested_category(monkeypatch, tmp_path):
+def test_all_preset_preserves_source_lines_for_each_requested_category(monkeypatch, tmp_path, industry_clock):
     import tradingagents.dataflows.config as config_module
     from tradingagents.dataflows import china_a_enhancements as enh
     from tradingagents.dataflows.config import set_config
@@ -636,7 +636,9 @@ def industry_sources(monkeypatch, tmp_path, industry_clock):
     sources = SimpleNamespace(
         stock_individual_info_em=Mock(return_value=pd.DataFrame({"行业": ["半导体"]})),
         stock_sector_fund_flow_rank=Mock(),
-        stock_info_global_em=Mock(return_value=pd.DataFrame({"标题": ["半导体政策"]})),
+        stock_info_global_em=Mock(return_value=pd.DataFrame({
+            "标题": ["半导体政策"], "发布时间": ["2026-06-30T00:01:00+08:00"],
+        })),
     )
     monkeypatch.setattr(enh, "ak", sources)
     return sources
@@ -737,7 +739,7 @@ def test_today_sector_metrics_do_not_backfill_a_historical_report(industry_sourc
 
 
 @pytest.mark.unit
-def test_new_year_news_skips_today_sector_only(monkeypatch, industry_sources, industry_clock):
+def test_new_year_news_skips_today_industry_sources(monkeypatch, industry_sources, industry_clock):
     from unittest.mock import Mock
 
     from tradingagents.analysis_budget import analysis_budget_scope
@@ -767,7 +769,9 @@ def test_new_year_news_skips_today_sector_only(monkeypatch, industry_sources, in
     assert budget.receipt()["admitted_attempts"] == 0
     assert text.startswith("BASE NEWS")
     assert "分红公告" in text and "披露" in text
-    assert "industry=半导体" in text and "title=半导体政策" in text
+    industry_sources.stock_individual_info_em.assert_not_called()
+    industry_sources.stock_info_global_em.assert_not_called()
+    assert "industry=半导体" not in text and "title=半导体政策" not in text
     assert "Overall status: partial" in text
     assert "Source unavailable: stock_sector_fund_flow_rank (today-only sector data)" in text
 
@@ -793,4 +797,76 @@ def test_sector_response_crossing_shanghai_midnight_is_unavailable(
     text = get_china_a_enhancements("600895.SS", "2026-12-31", "industry_policy")
     industry_sources.stock_sector_fund_flow_rank.assert_called_once_with(indicator="今日")
     assert "Source unavailable: stock_sector_fund_flow_rank (today-only sector data)" in text
-    assert "9.87" not in text and "title=半导体政策" in text
+    industry_sources.stock_info_global_em.assert_not_called()
+    assert "9.87" not in text and "title=半导体政策" not in text
+
+
+@pytest.mark.unit
+def test_industry_headlines_require_timed_matches(industry_sources):
+    from types import SimpleNamespace
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    def collect(rows):
+        industry_sources.stock_info_global_em.return_value = pd.DataFrame(rows)
+        return enh._collect_industry_policy(SimpleNamespace(akshare_code="600895"), "2026-06-30")[-1]
+
+    bad = [{"标题": "半导体缺时间"}] + [
+        {"标题": "半导体拒绝", "发布时间": t}
+        for t in (None, "00:00:01", "2026-06-30", "2026-06-30 00:00:01",
+                  "2026-02-31T16:00:00Z", "2026-06-29T16:00:00-00:00",
+                  "2026-06-30T00:00:00+07:60", "2026-06-29T15:59:59Z",
+                  "2026-06-30T00:01:00.000001+08:00", "2026-07-01T00:00:00+08:00")
+    ]
+    good = [{"标题": f"半导体{i}", "发布时间": "2026-06-29T16:01:00Z"} for i in range(4)]
+    assert collect(bad).status == "unavailable"
+    assert not collect(bad * 3 + good).records
+    result = collect(bad + [dict(good[0], 标题=""), dict(good[0], 标题="半导")] + good)
+    assert len(result.records) == 3
+    for i, record in enumerate(result.records):
+        assert f"title=半导体{i}" in record
+        assert "industry keyword match; published_at=2026-06-30T00:01:00+08:00" in record
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("target", ["stock_individual_info_em", "stock_info_global_em"])
+@pytest.mark.parametrize("before", [True, False])
+def test_industry_midnight(monkeypatch, industry_sources, industry_clock, target, before):
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    original = enh._call_source
+    midnight = datetime(2026, 6, 30, 16, tzinfo=timezone.utc)
+
+    def cross(name, fn):
+        if name == target and before:
+            industry_clock.instant = midnight
+        result = original(name, fn)
+        if name == target and not before:
+            industry_clock.instant = midnight
+        return result
+
+    monkeypatch.setattr(enh, "_call_source", cross)
+    out = enh.get_china_a_enhancements("600895.SS", "2026-06-30", "industry_policy")
+    assert getattr(industry_sources, target).call_count == int(not before)
+    assert "Overall status: failed" in out and "半导体" not in out
+
+
+@pytest.mark.unit
+def test_industry_cache_crossing_midnight(monkeypatch, industry_sources, industry_clock):
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    cache = {}
+    monkeypatch.setattr(enh, "_write_cache", cache.__setitem__)
+    monkeypatch.setattr(enh, "_read_cache", cache.get)
+    args = ("600895.SS", "2026-06-30", "industry_policy")
+    today = enh.get_china_a_enhancements(*args)
+    assert "industry=半导体" in today and "title=半导体政策" in today
+
+    def read(path):
+        industry_clock.instant = datetime(2026, 6, 30, 16, tzinfo=timezone.utc)
+        return cache.get(path)
+
+    monkeypatch.setattr(enh, "_read_cache", read)
+    for _ in range(2):
+        assert "半导体" not in enh.get_china_a_enhancements(*args)
+    industry_sources.stock_individual_info_em.assert_called_once()
+    industry_sources.stock_info_global_em.assert_called_once()
