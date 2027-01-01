@@ -161,7 +161,7 @@ if (Test-Path -LiteralPath $testTemp) { throw 'Expected a new test directory' }
 
 600895.SH 的盘中媒体规则用于完整报告的独立参考段落。600919.SH 的公告用例通过同一 PowerShell Full 入口显式选择 `-SupplementEvidence -SupplementTicket … -SupplementOriginalsSha256 …`，使用既有 v2 合成目录和独立审核包。附录在报告封存后发布。文本分别列出目录候选数和经正文、URL 或发布主体及文档 ID 去重的原文组数，并显示代表原文的版本及取得时间。有候选而无相应审核原文时，逐条记录 `reviewed_original_missing`。空目录与目录超时有独立的终态。上述数量只描述本次断网材料的可用性，正式覆盖和评级由 Full 原流程计算。
 
-运行两股断网用例需 Windows 和现有的两个开发环境。生产者使用 [MyAgentSearch #9 的合并版本](https://github.com/bgscr/MyAgentSearch/commit/acf36ec4ecf0b7bb916838312e5ef800f282f9f1)；公告模块的协议指纹仍按原合同校验。设置上文的 `MYAGENTSEARCH_OFFLINE_CHECKOUT` 和 `MYAGENTSEARCH_OFFLINE_PYTHON`，选择短名、空的合成临时目录，以现有 TradingAgents 测试解释器运行：
+运行两股断网用例需 Windows 和现有的两个开发环境。银行公告配对用例要求生产者工作树干净且 HEAD 精确为 [2f92a4246a4ac44cc09602765650bada41989996](https://github.com/bgscr/MyAgentSearch/commit/2f92a4246a4ac44cc09602765650bada41989996)，公告模块的协议指纹仍按原合同校验；不得用 #9 合并提交替代该固定提交。通用 v2 公告配对和媒体配对分别沿用上文各自的生产者版本要求。未设置生产者目录的跨仓用例属于跳过，不算验收通过。设置上文的 `MYAGENTSEARCH_OFFLINE_CHECKOUT` 和 `MYAGENTSEARCH_OFFLINE_PYTHON`，选择短名、空的合成临时目录，以现有 TradingAgents 测试解释器运行：
 
 ```powershell
 python -B -m pytest -q -p no:cacheprovider --basetemp $testTemp tests/test_personal_bank_announcement_pair.py tests/test_personal_preanalysis.py
