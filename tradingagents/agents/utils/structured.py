@@ -536,7 +536,7 @@ def invoke_structured_or_freetext(
         except Exception as exc:
             logger.warning(
                 "%s: structured-output invocation failed (%s); retrying once as free text",
-                agent_name, exc,
+                agent_name, type(exc).__name__,
             )
 
     if agent_name == "Trader":
