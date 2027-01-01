@@ -125,6 +125,7 @@ def _terminal_matches(audit, receipt, encode):
     analysis = audit.get("analysis_outcome_contract", False)
     integrity = terminal.get("evidence_integrity_status")
     if receipt.get("outcome") == "trading_decision":
+        gate = audit.get("decision_gate")
         return (
             receipt.get("rating_status") == "validated_decision"
             and type(decision) is dict and analysis is None
@@ -133,6 +134,11 @@ def _terminal_matches(audit, receipt, encode):
             and terminal.get("trading_decision_id") == decision["decision_id"]
             and terminal.get("analysis_outcome_sha256", False) is None
             and integrity == decision.get("integrity_status") in ("decision_ready", "degraded")
+            and type(gate) is dict
+            and set(gate) == {"permitted", "readiness", "diagnostic_codes"}
+            and gate["permitted"] is True
+            and gate["readiness"] == integrity
+            and gate["diagnostic_codes"] == []
             and coverage["decision_assertions"]["ratio"] == 1.0
         )
     return (
