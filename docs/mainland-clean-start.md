@@ -14,6 +14,8 @@ py -3.13 -m venv .venv
 
 将自己的 `TUSHARE_TOKEN` 和 `DEEPSEEK_API_KEY` 一起配置在项目根目录的私有 `.env`，或一起配置在当前进程环境中。使用有权访问当前上市证券资料、交易日历、行情与财务报表的 Tushare 账户。默认模型为 `deepseek-v4-flash` 和 `deepseek-v4-pro`。如果账户需要其他受支持的 DeepSeek 型号，可用 `TRADINGAGENTS_QUICK_THINK_LLM` 和 `TRADINGAGENTS_DEEP_THINK_LLM` 指定。
 
+如果当前进程环境明确指定不受个人研究入口支持的模型供应商、后端地址或模型（例如 `TRADINGAGENTS_LLM_PROVIDER=openai`），入口会在读取账户凭据或采集数据前返回 `personal_llm_selection_unsupported`、退出码 2 和零尝试记录，不会静默替换成 DeepSeek。此检查不代表 Personal Full 已支持 OpenAI。
+
 `-CheckOnly` 完全离线。首次出现 `market_cache_missing` 和退出码 2 表示尚无可核验的本地行情。确认愿意使用账户配额和模型费用后，选择自己的股票，显式运行一次。例如深市股票：
 
 ```powershell
