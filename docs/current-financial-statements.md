@@ -77,18 +77,16 @@ retained with visible degradation, stale or missing announcement intervals, and
 fixed failure codes. Cache reuse does not relabel an old observation as freshly
 retrieved. Historical response observations remain in the cache after refresh.
 
-Validated financial tool failures appear in Acquisition Outcomes even when
-uncited. Repeated messages for the same outcome count once. A failure cannot
-support a financial claim. `empty_frame` means no usable period was selected.
-It establishes neither a zero balance nor the absence of a filing. `disconnect`
-does not identify which party caused the interruption.
+The Acquisition Outcomes section lists validated financial tool failures even
+when the model omits them. The tool call ID, tool name, stock and cutoff
+must match. Repeated messages for the same terminal outcome count once
+and add no source attempt. The model's factual source catalog excludes
+these records. A failure cannot support a financial claim or investment premise.
 
-The explicit HTTPS client checks decoded cells before DataFrame conversion.
-It rejects nonfinite numbers and nested values without retrying. Optional
-`adapter_metadata.response_values` records type counts, capped at 65535,
-with separate counts for `cost_fin_assets` and `fair_value_fin_assets`.
-These counts do not establish financial completeness. Older cached responses
-without this field provide no evidence of pre-conversion types.
+`empty_frame` means no usable period was selected. It establishes neither a
+zero balance nor the absence of a filing. `disconnect` does not identify the
+party responsible. Reporting a failure does not trigger another request,
+change the completeness checks or fill missing fields.
 
 CURRENT output supports provider-declared industrial/non-bank and bank schemas.
 Unknown, insurance, securities and other unsupported company types are unavailable
@@ -108,13 +106,45 @@ scope remains reusable. Old checkpoint files remain unchanged; the changed route
 binding can reject their resumption. Start a new analysis to reuse fresh raw cache
 under the new presentation, rather than rewriting a historical checkpoint.
 
+### Conversion diagnostics for CURRENT responses
+
+The HTTPS client checks decoded JSON cells before constructing a DataFrame.
+It distinguishes nulls, finite numbers (including zero), text and booleans
+before conversion. Nonfinite numbers, including numeric overflow to infinity,
+and unsupported values such as nested objects or arrays cause a malformed
+response failure. The client makes one attempt without retrying. It never
+substitutes zero or another field for a missing amount.
+
+Successful artifacts may include `adapter_metadata.response_values` alongside
+the completeness assessment. The `financial-response-values-v1` summary records
+row and column counts and six cell counts (`null`, `number`, `text`, `boolean`,
+`nonfinite`, `unsupported`). It also records separate counts for
+`cost_fin_assets` and `fair_value_fin_assets`. An absent column has a null
+summary. A present column with no rows has zero counts. A null cell counts
+toward `null`. Each count stops at 65535, which means 65535 or more.
+
+The summary omits arbitrary column names, cell values, response messages,
+request content, credentials and destinations. When a cell fails validation,
+the optional failure metadata includes the bounded summary and the fixed
+error code `financial_response_values_invalid`. At the start of each query,
+the client clears `response_values` and `response_completeness` so an early
+failure cannot inherit observations from an earlier table.
+
+Acquisition and cache decoding check any retained summary against the stored
+scalar types. The counts describe decoded JSON before conversion. They cannot
+establish wire bytes, financial completeness or report availability and do
+not change qualification rules, cutoffs or the handling of gaps.
+
+Older artifacts without the summary remain readable. Their pre-conversion
+types remain unknown. No migration, refresh or timestamp change is required.
+
 ## Manual acceptance, pending endpoint decision
 
-`scripts/accept_financial_statements.py` requires an explicit `--ticker`, destination,
-non-secret account label, analysis date and fresh external output directory. Default
-mode is synthetic and offline. Both processes resolve the pinned source registry;
-SH/SS aliases share canonical identity. Synthetic samples cover 600895.SH, 601328.SH
-and 601658.SH without changing production industry classification.
+The standalone `scripts/accept_financial_statements.py` command requires
+`--ticker`, `--destination`, a non-secret `--account` label, `--as-of` and
+a fresh external `--output` directory. The default is synthetic and offline.
+Both workers use the pinned registry. SH/SS aliases share a canonical identity.
+Synthetic fixtures cover 600895.SH, 601328.SH and 601658.SH.
 
 Do not run live until the operator explicitly selects the HTTPS destination with
 an understood support evidence gap. The public SDK/documentation historically
@@ -122,12 +152,12 @@ use HTTP; an HTTPS address being implemented here does not establish official
 ordinary REST support or account entitlement. Do not downgrade HTTP or probe a
 new destination. No runnable live command is provided while this is unresolved.
 
-Once that decision is resolved, the minimum manual acquisition is **601328.SH only**:
-the user enters the token at the hidden prompt on their own machine. The agent
-does not handle it. The reservation allows at most three sequential unique table
-POST attempts, stops at the first failure, and never retries or redirects. Socket
-timeout is 30 seconds; each child has a 180-second parent deadline, including the
-prompt. A timeout or interruption is a stopped run, not authority to try again.
+The proposed manual live check covers **601328.SH only**. It requires separate
+authorization for the ticker, destination and account. The operator enters
+the token at the hidden prompt. The reservation allows one POST per table,
+up to three sequential attempts. It stops at the first failure with no retries
+or redirects. The socket timeout is 30 seconds. Each worker has 180 seconds,
+including any prompt. A timeout or interruption ends the run.
 
 The prompt accepts only the Tushare token, not a model API key. Empty input,
 whitespace, control characters, listed invisible Unicode ranges, quotes and common
