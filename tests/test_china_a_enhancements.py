@@ -163,7 +163,7 @@ def test_category_filter_omits_unrequested_sections(monkeypatch, tmp_path):
         enh.ak,
         "stock_individual_notice_report",
         lambda security, symbol, begin_date, end_date: pd.DataFrame(
-            {"title": ["dividend announcement"], "date": ["2026-06-20"]}
+            {"code": ["600895"], "title": ["dividend announcement"], "date": ["2026-06-20"]}
         ),
     )
     monkeypatch.setattr(enh.ak, "stock_zh_a_disclosure_report_cninfo", lambda **kwargs: pd.DataFrame())
@@ -192,7 +192,12 @@ def test_announcement_output_exposes_structured_monetary_facts(monkeypatch, tmp_
         enh.ak,
         "stock_individual_notice_report",
         lambda **kwargs: pd.DataFrame(
-            {"title": ["重大合同金额3.5万元公告"], "date": ["2026-06-20"]}
+            [
+                {"代码": "600895", "公告日期": "2026-06-30", "公告标题": "他股公告8万元"},
+                {"代码": "000333", "公告日期": "2026-07-01", "公告标题": "未来公告9万元"},
+                {"代码": "000333", "公告日期": datetime(2026, 4, 1).date(), "公告标题": "分红公告"},
+                {"代码": "000333", "公告日期": "2026-06-30 23:59:59", "公告标题": "重大合同金额3.5万元公告"},
+            ]
         ),
     )
     monkeypatch.setattr(
@@ -202,12 +207,48 @@ def test_announcement_output_exposes_structured_monetary_facts(monkeypatch, tmp_
     )
 
     out = enh.get_china_a_enhancements_for_categories(
-        "600895.SS", "2026-06-30", "announcements", {"announcements"}
+        "000333.SZ", "2026-06-30", "announcements", {"announcements"}
     )
 
+    assert "date=2026-04-01" in out and "date=2026-06-30 23:59:59" in out
+    assert "他股" not in out and "未来" not in out
+    assert '"value":"80000"' not in out and '"value":"90000"' not in out
     assert "## Structured Monetary Source Facts" in out
     assert '"value":"35000"' in out
     assert "stock_individual_notice_report:2026-06-30" in out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("invalid", [
+    {"代码": None}, {"代码": 333}, {"代码": "333"}, {"代码": "０００３３３"},
+    {"代码": " 000333"}, {"代码": "600895"}, {"code": "600895"},
+    {"公告标题": " "}, {"公告标题": None}, {"公告标题": ["公告"]}, {"公告标题": "NaN"},
+    {"公告标题": "公告\n8万元"}, {"title": "其他公告"},
+    {"公告日期": None}, {"公告日期": "2026-06-31"}, {"公告日期": "2026-03-31"},
+    {"公告日期": "2026-07-01"}, {"date": "2026-06-29"}, {"公告时间": "bad"},
+])
+def test_bad_eastmoney_notice_is_unavailable(monkeypatch, invalid):
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    row = {"代码": "000333", "公告标题": "合同公告", "公告日期": "2026-06-30"}
+    monkeypatch.setattr(enh.ak, "stock_individual_notice_report", lambda **kw: pd.DataFrame([row | invalid]))
+    monkeypatch.setattr(enh.ak, "stock_zh_a_disclosure_report_cninfo", lambda **kw: pd.DataFrame([
+        {"公告标题": "独立披露", "公告时间": "2026-06-30"},
+    ]))
+    east, cn = enh._collect_announcements(enh.resolve_china_a_symbol("000333.SZ"), "2026-06-30")
+    assert east.status == "unavailable" and east.as_of is None and not east.records
+    assert cn.records == ("date=2026-06-30; title=独立披露",)
+
+
+@pytest.mark.unit
+def test_valid_low_priority_notice_is_not_a_source_failure(monkeypatch):
+    from tradingagents.dataflows import china_a_enhancements as enh
+
+    row = {"代码": "000333", "公告标题": "普通通知", "公告日期": "2026-06-30", "date": "2026-06-30"}
+    monkeypatch.setattr(enh.ak, "stock_individual_notice_report", lambda **kw: pd.DataFrame([row]))
+    monkeypatch.setattr(enh.ak, "stock_zh_a_disclosure_report_cninfo", lambda **kw: pd.DataFrame())
+    east, _ = enh._collect_announcements(enh.resolve_china_a_symbol("000333.SZ"), "2026-06-30")
+    assert east.status == "ok" and "no high-priority" in east.records[0]
 
 
 @pytest.mark.unit
@@ -534,7 +575,7 @@ def test_all_preset_preserves_source_lines_for_each_requested_category(monkeypat
         enh.ak,
         "stock_individual_notice_report",
         lambda security, symbol, begin_date, end_date: pd.DataFrame(
-            {"title": ["dividend announcement"], "date": ["2026-06-20"]}
+            {"code": ["600895"], "title": ["dividend announcement"], "date": ["2026-06-20"]}
         ),
     )
     monkeypatch.setattr(enh.ak, "stock_zh_a_disclosure_report_cninfo", lambda **kwargs: pd.DataFrame())
@@ -624,7 +665,7 @@ def test_missing_global_news_keeps_routed_news_and_other_sources(monkeypatch, in
     monkeypatch.setitem(interface.VENDOR_METHODS["get_news"], "akshare", base)
     del industry_sources.stock_info_global_em
     industry_sources.stock_individual_notice_report = Mock(
-        return_value=pd.DataFrame({"公告标题": ["分红公告"], "公告日期": ["2026-06-29"]})
+        return_value=pd.DataFrame({"代码": ["600895"], "公告标题": ["分红公告"], "公告日期": ["2026-06-29"]})
     )
     industry_sources.stock_zh_a_disclosure_report_cninfo = Mock(
         return_value=pd.DataFrame({"公告标题": ["披露"], "公告时间": ["2026-06-30"]})
@@ -715,7 +756,7 @@ def test_new_year_news_skips_today_sector_only(monkeypatch, industry_sources, in
     set_config(config)
     monkeypatch.setitem(interface.VENDOR_METHODS["get_news"], "akshare", Mock(return_value="BASE NEWS"))
     industry_sources.stock_individual_notice_report = Mock(
-        return_value=pd.DataFrame({"公告标题": ["分红公告"], "公告日期": ["2026-12-30"]})
+        return_value=pd.DataFrame({"代码": ["600895"], "公告标题": ["分红公告"], "公告日期": ["2026-12-30"]})
     )
     industry_sources.stock_zh_a_disclosure_report_cninfo = Mock(
         return_value=pd.DataFrame({"公告标题": ["披露"], "公告时间": ["2026-12-31"]})
