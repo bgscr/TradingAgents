@@ -1,11 +1,36 @@
 """Replay one independently reviewed vendor bulletin page, limited to the collector's first 30."""
-from datetime import date, datetime
-from hashlib import sha256
 import json
+import re
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
 from zoneinfo import ZoneInfo
 
 URL = ("https://np-weblist.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724"
        "&fastColumn=102&sortEnd=&pageSize=200&req_trace=1710315450384")
+
+# Only constrain the offset and precision. Leave calendar and clock syntax to Python.
+_EVIDENCE_OFFSET = re.compile(r"(?:Z|[+-]\d{2}(?::?[0-5]\d){0,2}(?:[.,](\d+))?)\Z", re.ASCII)
+
+
+def parse_evidence_time(value: str) -> datetime:
+    """Reject offset overflow and nonzero digits that fromisoformat would discard."""
+    offset = _EVIDENCE_OFFSET.search(value) if isinstance(value, str) else None
+    if not offset or re.search(r"[.,][0-9]{6}0*[1-9]", value):
+        raise ValueError("invalid_evidence_time")
+    # Python 3.10 needs extended offsets and at most six fractional digits.
+    zone = offset.group()
+    if zone == "Z":
+        zone = "+00:00"
+    elif len(zone) == 5 and zone[1:].isdigit():
+        zone = zone[:3] + ":" + zone[3:]
+    stamp = re.sub(r"([.,][0-9]{6})0+", r"\1", value[:offset.start()] + zone)
+    parsed = datetime.fromisoformat(stamp)
+    # CPython folds offsets below one second into UTC, even for an exact microsecond.
+    if offset[1] and parsed.utcoffset() == timedelta(0):
+        delta = timedelta(microseconds=int(offset[1][:6].ljust(6, "0")))
+        return parsed.replace(tzinfo=timezone(-delta if zone.startswith("-") else delta))
+    return parsed
+
 
 def project(raw, *, reviewed_capture, ticker, cutoff):
     # The caller must supply reviewed capture and instrument-profile metadata independently.
@@ -15,7 +40,7 @@ def project(raw, *, reviewed_capture, ticker, cutoff):
         or proof["redirected"] is not False or proof["ticker"]!=ticker or digest!=proof["sha256"]):
         raise ValueError("unbound_capture")
     day=date.fromisoformat(cutoff)
-    observed=datetime.fromisoformat(proof["observed_at"])
+    observed=parse_evidence_time(proof["observed_at"])
     terms=proof["profile_terms"]
     if (observed.utcoffset() is None or observed.astimezone(ZoneInfo("Asia/Shanghai")).date()!=day
         or proof["profile_as_of"]!=cutoff or not isinstance(terms,list) or not terms
@@ -31,7 +56,7 @@ def project(raw, *, reviewed_capture, ticker, cutoff):
             raise ValueError("invalid_headline")
         if not any(term in title for term in terms):
             continue
-        shown=datetime.fromisoformat(row["showTime"])
+        shown=parse_evidence_time(row["showTime"])
         if shown.utcoffset() is None or shown>observed:
             raise ValueError("unverified_display_time")
         if len(selected)<3:

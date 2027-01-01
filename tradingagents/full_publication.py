@@ -1,6 +1,6 @@
 """Run-owned, single-worker supplemental publication. No live provider is registered here."""
 from contextvars import ContextVar, copy_context
-from datetime import date, datetime
+from datetime import date
 from hashlib import sha256
 import json
 from threading import Event
@@ -60,7 +60,7 @@ def collect(owner, budget, ticker, cutoff, cancel, *, margin_only=False):
                     budget.check()
                     receipts[source] = dict(category=category, **owner[source].read(ticker, cutoff, owner[source].mode))
                     continue
-                from tradingagents.scoped_bulletin import ReviewedBulletin
+                from tradingagents.scoped_bulletin import ReviewedBulletin, parse_evidence_time
                 if source == "stock_info_global_em" and type(owner[source]) is ReviewedBulletin:
                     budget.check()
                     receipts[source] = owner[source].read(ticker, cutoff)
@@ -84,7 +84,7 @@ def collect(owner, budget, ticker, cutoff, cancel, *, margin_only=False):
                     if set(row) != {"ticker", "date", "published_at", "text"} or row["ticker"] != ticker:
                         raise ValueError("projection_binding")
                     day = date.fromisoformat(row["date"])
-                    published = datetime.fromisoformat(row["published_at"])
+                    published = parse_evidence_time(row["published_at"])
                     if published.utcoffset() is None or not isinstance(row["text"], str) or not row["text"].strip():
                         raise ValueError("projection_content")
                     publication_day = published.astimezone(ZoneInfo("Asia/Shanghai")).date()
