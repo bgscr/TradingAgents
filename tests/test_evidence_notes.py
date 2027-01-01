@@ -1,5 +1,6 @@
 """Synthetic source-bound limitations and identity metadata; no external data."""
 from hashlib import sha256
+from unittest.mock import Mock
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
@@ -82,6 +83,61 @@ def note(**updates):
         "source_ref": REF, "source_quote": LIMIT}
     data.update(updates)
     return data
+
+
+def _report_call(label):
+    return {"name": "AnalystEvidenceReport", "id": label, "type": "tool_call",
+        "args": {"report_markdown": f"Synthetic report {label}.",
+                 "material_claims": [claim("Net profit was 123.45 CNY.")], "evidence_notes": [note()]}}
+
+
+def _process_calls(calls, *, acquisition_only=False, finish="tool_calls"):
+    response = AIMessage(content="PRIVATE_DRAFT", tool_calls=calls,
+                         response_metadata={"finish_reason": finish})
+    finalizer = Mock()
+    result = process_analyst_response(response, finalizer=finalizer, analyst="fundamentals",
+        ticker=SYMBOL, trade_date=DATE, messages=[], acquisition_only=acquisition_only)
+    finalizer.invoke.assert_not_called()
+    return result
+
+
+@pytest.mark.parametrize("order,acquisition_only,finish,reason", [
+    ("AB", False, "tool_calls", "validation_error"),
+    ("BA", False, "tool_calls", "validation_error"),
+    ("AB", True, "tool_calls", "incomplete_acquisition"),
+    ("AB", False, "length", "output_limit"),
+])
+def test_multiple_report_calls_never_select_a_report(order, acquisition_only, finish, reason):
+    result = _process_calls([_report_call(label) for label in order],
+                            acquisition_only=acquisition_only, finish=finish)
+    assert result.submission_source.status is EvidenceStatus.UNAVAILABLE
+    assert result.submission_source.required and result.submission_source.detail == reason
+    assert result.claims == result.notes == ()
+    assert result.message.tool_calls == []
+    assert result.message.content == result.report
+    assert "Synthetic report" not in result.report and "PRIVATE_DRAFT" not in result.report
+    diagnostic = result.message.response_metadata["analyst_submission_diagnostic"]
+    assert diagnostic["stage"] == "initial_response" and diagnostic["attempts"] == 1
+
+
+def test_single_report_call_keeps_claim_and_note():
+    result = _process_calls([_report_call("A")])
+    assert result.submission_source.status is EvidenceStatus.AVAILABLE
+    assert result.submission_source.detail == "direct_tool"
+    assert result.report == "Synthetic report A."
+    assert [item.claim_id for item in result.claims] == ["fundamentals.profit"]
+    assert [item.note_id for item in result.notes] == ["fundamentals.bank_gap"]
+
+
+@pytest.mark.parametrize("acquisition_only", [False, True])
+def test_multiple_report_calls_leave_data_calls_in_order(acquisition_only):
+    data = [{"name": name, "id": name, "type": "tool_call", "args": {"ticker": SYMBOL, "curr_date": DATE}}
+            for name in ("get_income_statement", "get_balance_sheet")]
+    result = _process_calls([_report_call("A"), data[0], _report_call("B"), data[1]],
+                            acquisition_only=acquisition_only)
+    assert result.message.tool_calls == data
+    assert result.report == "" and result.submission_source is None
+    assert result.claims == result.notes == ()
 
 
 def submit(current, *, claims=(), notes=(), finalizer=None):
