@@ -80,6 +80,9 @@ def _cache_path(ticker: str, curr_date: str, preset: str, categories: set[str]) 
         identity["eastmoney_notice_policy"] = "code-title-date-v1"
     if CATEGORY_FLOW_SENTIMENT in categories:
         identity["individual_fund_flow_projection"] = "percent-only-v1"
+    if CATEGORY_INDUSTRY_POLICY in categories:
+        identity["industry_projection"] = "timed-v1"
+        identity["industry_today"] = _industry_today(curr_date)
     key = json.dumps(identity, sort_keys=True)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return _cache_root() / f"{digest}.md"
@@ -695,14 +698,54 @@ def _sector_flow_result(frame: pd.DataFrame, terms: list[str], curr_date: str) -
     return SourceResult(source, "ok", curr_date, tuple(records))
 
 
+def _industry_today(curr_date: str) -> bool:
+    try:
+        return curr_date == datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    except KeyError:  # ZoneInfoNotFoundError
+        return False
+
+
+def _headline_time(value, observed: datetime) -> str | None:
+    # This feed has no proven default timezone. Never localize a naive value.
+    if not isinstance(value, str) or value.endswith("-00:00") or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+        r"(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))", value,
+    ):
+        return None
+    try:
+        local = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(observed.tzinfo)
+    except (ValueError, OverflowError):
+        return None
+    return local.isoformat() if local.date() == observed.date() and local <= observed else None
+
+
 def _collect_industry_policy(instrument, curr_date: str) -> list[SourceResult]:
+    def off_day():
+        return [
+            SourceResult("stock_individual_info_em", "unavailable", None, error="today-only profile"),
+            SourceResult("stock_sector_fund_flow_rank", "unavailable", None, error="today-only sector data"),
+            SourceResult("stock_info_global_em", "unavailable", None, error="today-only headlines"),
+        ]
+
+    def call_today(source, fn):
+        def guarded():
+            if not _industry_today(curr_date):
+                raise ValueError("today-only industry data")
+            return fn()
+
+        return _call_source(source, guarded)
+
+    if not _industry_today(curr_date):
+        return off_day()
     results: list[SourceResult] = []
     profile_terms: list[str] = []
 
-    frame, error = _call_source(
+    frame, error = call_today(
         "stock_individual_info_em",
         lambda: ak.stock_individual_info_em(symbol=instrument.akshare_code),
     )
+    if not _industry_today(curr_date):
+        return off_day()
     if error:
         results.append(error)
     else:
@@ -730,46 +773,49 @@ def _collect_industry_policy(instrument, curr_date: str) -> list[SourceResult]:
                 f"stock_code={instrument.akshare_code}; no industry/concept fields returned"
             ]
         results.append(SourceResult("stock_individual_info_em", "ok", curr_date, tuple(records)))
-    has_profile_terms = bool(profile_terms)
 
     frame, error = _call_source(
         "stock_sector_fund_flow_rank",
         lambda: _fetch_today_sector_flow(curr_date),
     )
+    if not _industry_today(curr_date):
+        return off_day()
     if error:
         results.append(error)
     else:
         results.append(_sector_flow_result(frame, profile_terms, curr_date))
 
-    frame, error = _call_source("stock_info_global_em", lambda: ak.stock_info_global_em())
+    source = "stock_info_global_em"
+    if not profile_terms:
+        results.append(SourceResult(source, "unavailable", None, error="no industry/concept terms"))
+        return results
+
+    observed = datetime.now(ZoneInfo("Asia/Shanghai"))
+    if curr_date != observed.date().isoformat():
+        return off_day()
+    frame, error = call_today(source, lambda: ak.stock_info_global_em())
+    received = datetime.now(ZoneInfo("Asia/Shanghai"))
+    if curr_date != received.date().isoformat() or received < observed:
+        return off_day()
     if error:
         results.append(error)
     else:
         records = []
-        if has_profile_terms:
-            for _, row in frame.head(30).iterrows():
-                title = _first_present(row, ("title", "标题", "新闻标题", "鏍囬", "鏂伴椈鏍囬"))
-                if not _matches_any_term(title, profile_terms):
-                    continue
-                records.append(
-                    "title={title}; source={source}".format(
-                        title=title,
-                        source=_first_present(row, ("source", "来源", "文章来源", "鏉ユ簮", "鏂囩珷鏉ユ簮")),
-                    )
-                )
-                if len(records) >= 3:
-                    break
-        if not records:
-            if has_profile_terms:
-                records = [
-                    "no policy/industry headline matched ticker industry/concepts: "
-                    + ", ".join(profile_terms[:5])
-                ]
-            else:
-                records = [
-                    "no ticker-specific industry/concept fields available to filter policy headlines"
-                ]
-        results.append(SourceResult("stock_info_global_em", "ok", curr_date, tuple(records)))
+        for _, row in frame.head(30).iterrows():
+            stamp = _headline_time(row.get("发布时间"), observed)
+            if not stamp:
+                continue
+            title = _first_present(row, ("title", "标题", "新闻标题", "鏍囬", "鏂伴椈鏍囬"))
+            if not any(term.lower() in title.lower() for term in profile_terms):
+                continue
+            outlet = _first_present(row, ("source", "来源", "文章来源", "鏉ユ簮", "鏂囩珷鏉ユ簮"))
+            records.append(f"industry keyword match; published_at={stamp}; title={title}; source={outlet}")
+            if len(records) >= 3:
+                break
+        if records:
+            results.append(SourceResult(source, "ok", curr_date, tuple(records)))
+        else:
+            results.append(SourceResult(source, "unavailable", None, error="no dated industry match"))
 
     return results
 
@@ -796,7 +842,14 @@ def get_china_a_enhancements_for_categories(
         _announcement_window(curr_date)
     cache_path = _cache_path(ticker, curr_date, preset, allowed)
     cached = _read_cache(cache_path)
-    if cached is not None:
+
+    def same_projection() -> bool:
+        return (
+            CATEGORY_INDUSTRY_POLICY not in allowed
+            or cache_path == _cache_path(ticker, curr_date, preset, allowed)
+        )
+
+    if cached is not None and same_projection():
         return cached
 
     sections: list[SnapshotSection] = []
@@ -816,12 +869,12 @@ def get_china_a_enhancements_for_categories(
         add_section("Announcements and disclosures", _collect_announcements(instrument, curr_date))
     if CATEGORY_INDUSTRY_POLICY in allowed:
         add_section(
-            "Industry, sector, and policy context",
+            "Industry, sector, and keyword-matched headlines",
             _collect_industry_policy(instrument, curr_date),
         )
 
     text = _format_snapshot(instrument.yahoo_symbol, curr_date, preset, sections)
-    if text and _should_cache_snapshot(sections):
+    if text and _should_cache_snapshot(sections) and same_projection():
         _write_cache(cache_path, text)
     return text
 
