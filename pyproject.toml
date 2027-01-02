@@ -77,7 +77,7 @@ tradingagents = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers -m 'not installed_release'"
+addopts = "-ra --strict-markers -m 'not live and not installed_release'"
 markers = [
     "installed_release: audit an independently reviewed installation and its local release manifest",
     "unit: fast isolated unit tests",

@@ -1,10 +1,16 @@
 """Synthetic contract tests. No pytest import, filesystem access or child process."""
 
+import json
 import os
+import sys
 import unittest
-from pathlib import Path
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from scripts import test_policy_qualified_offline as bounded
 from scripts.offline_test_policy import IsolationMonitor, OfflineTestPlan
 
 _ROOT = Path("C:/synthetic/run" if os.name == "nt" else "/synthetic/run")
@@ -118,3 +124,149 @@ class OfflineTestPolicyTests(unittest.TestCase):
                 plan.require_success(code)
             with self.assertRaises(RuntimeError):
                 plan.require_success(0)
+
+
+class BoundedOfflineRunnerTests(unittest.TestCase):
+    """Exercise the separate -I -B -S entry point with in-memory substitutes."""
+
+    def run_stub(self, *selectors, blocked=(), allowed=(), stack_error=None, pytest_code=0):
+        self.files = {}
+        self.hooks = []
+        self.env = dict.fromkeys(
+            ("HTTPS_PROXY", "LANGSMITH_TRACING", "AWS_SHARED_CREDENTIALS_FILE",
+             "HOME", "TMPDIR", "OPENAI_API_KEY", "PYTEST_ADDOPTS", "PYTEST_PLUGINS"),
+            "inherited",
+        )
+        self.env["RUN_LIVE_TUSHARE_TESTS"] = "1"
+        files = self.files
+
+        class MemoryPath(PurePosixPath):
+            @classmethod
+            def cwd(cls):
+                return cls("/source")
+
+            def resolve(self, *, strict=False):
+                return MemoryPath("/outside.py") if self.name == "alias.py" else self
+
+            def is_file(self):
+                return self.name != "missing.py"
+
+            def mkdir(self, **kwargs):
+                files[self.name] = None
+
+            def write_text(self, data, *, encoding):
+                files[self.name] = json.loads(data)
+
+        def run_tests(argv):
+            for event, values in allowed:
+                self.hooks[0](event, values)
+            for event, values in blocked:
+                with self.assertRaisesRegex(RuntimeError, "offline guard"):
+                    self.hooks[0](event, values)
+            return pytest_code
+
+        self.run_tests = Mock(side_effect=run_tests)
+        runtime = SimpleNamespace(
+            flags=SimpleNamespace(isolated=True, no_site=True), dont_write_bytecode=True,
+            path=[], addaudithook=self.hooks.append, version="test", executable="/python", modules={},
+        )
+        system = SimpleNamespace(
+            environ=self.env, fsdecode=os.fsdecode, O_WRONLY=os.O_WRONLY, O_RDWR=os.O_RDWR,
+            O_CREAT=os.O_CREAT, O_TRUNC=os.O_TRUNC, O_APPEND=os.O_APPEND,
+        )
+        self.stack = Mock(return_value=[], side_effect=stack_error)
+        selectors = selectors or ("tests/test_synthetic.py",)
+        argv = ["runner", "--dependencies", "/deps", "--scratch-root", "/offline-run", *selectors]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(bounded, "sys", runtime),
+            patch.object(bounded, "os", system),
+            patch.object(bounded, "Path", MemoryPath),
+            patch.object(bounded, "__file__", "/source/scripts/runner.py"),
+            patch.object(bounded, "traceback", SimpleNamespace(extract_stack=self.stack)),
+            patch.dict(sys.modules, pytest=SimpleNamespace(main=self.run_tests)),
+            redirect_stderr(StringIO()),
+        ):
+            return bounded.main()
+
+    def test_clean_environment_and_explicit_marker(self):
+        selector = "tests/test_synthetic.py::test_case"
+        self.assertEqual(self.run_stub(selector), 0)
+        self.assertNotIn("inherited", self.env.values())
+        self.assertEqual(self.env["HOME"], "/offline-run/profile")
+        self.assertEqual(self.env["TMPDIR"], "/offline-run/temp")
+        self.assertEqual(self.env["RUN_LIVE_TUSHARE_TESTS"], "0")
+        self.assertEqual(self.env["PYTHON_DOTENV_DISABLED"], "1")
+        self.assertEqual(self.env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"], "1")
+        argv = self.run_tests.call_args.args[0]
+        self.assertEqual(argv[argv.index("-m") + 1], "not live and not installed_release")
+        self.assertEqual(argv[-1], selector)
+
+    def test_reject_unsafe_selectors_before_scratch_creation(self):
+        for args in (
+            ("--", "-m", "live"), ("@arguments.txt",), ("",), ("tests",),
+            ("tests/../outside.py",), ("/outside.py::test_case",),
+            ("tests/alias.py",), ("tests/missing.py",),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit) as caught:
+                    self.run_stub(*args)
+                self.assertEqual(caught.exception.code, 2)
+                self.assertEqual(self.files, {})
+                self.assertEqual(self.hooks, [])
+                self.run_tests.assert_not_called()
+
+    def test_caught_violation_fails_without_hiding_pytest_result(self):
+        for raw, expected in ((0, 1), (4, 4)):
+            with self.subTest(raw=raw):
+                blocked = [("socket.getaddrinfo", ())]
+                self.assertEqual(self.run_stub(blocked=blocked, pytest_code=raw), expected)
+                result = self.files["result.json"]
+                self.assertEqual(result["exit_code"], expected)
+                self.assertEqual(result["pytest_exit_code"], raw)
+                self.assertEqual(result["guard_denials"][0]["event"], "socket.getaddrinfo")
+
+    def test_caught_writes_fail_even_when_pytest_reports_success(self):
+        inside, outside = "/offline-run/file", "/outside/file"
+        for event, values in (
+            ("open", (outside, "w", os.O_WRONLY)),
+            ("os.mkdir", (outside,)),
+            ("os.rename", (inside, outside)),
+            ("os.link", (outside, inside)),
+            ("os.symlink", (inside, outside)),
+            ("sqlite3.connect", (outside,)),
+            ("open", (object(), "w", os.O_CREAT)),
+        ):
+            with self.subTest(event=event, values=values):
+                self.assertEqual(self.run_stub(blocked=[(event, values)]), 1)
+                records = self.files["result.json"]["guard_denials"]
+                self.assertEqual([record["event"] for record in records], [event])
+                self.assertNotIn(outside, json.dumps(records))
+
+    def test_broken_diagnostics_cannot_erase_denials(self):
+        blocked = [("socket.getaddrinfo", ()), ("subprocess.Popen", ()), ("os.mkdir", ("/other",))]
+        for raw, expected in ((0, 1), (4, 4)):
+            with self.subTest(raw=raw):
+                code = self.run_stub(blocked=blocked, stack_error=OSError("private"), pytest_code=raw)
+                self.assertEqual(code, expected)
+                self.assertEqual(self.stack.call_count, len(blocked))
+                result = self.files["result.json"]
+                self.assertEqual(result["pytest_exit_code"], raw)
+                self.assertEqual(result["guard_denials"], [
+                    {"event": event, "disposition": "BLOCKED_BEFORE_OPERATION", "stack": []}
+                    for event, _ in blocked
+                ])
+
+    def test_permitted_synthetic_events_stay_clean(self):
+        inside = "/offline-run/file"
+        allowed = [
+            ("open", ("/outside/file", "r", os.O_RDONLY)),
+            ("open", (inside, "w", os.O_WRONLY)),
+            ("os.mkdir", ("/offline-run/dir",)),
+            ("os.rename", (inside, "/offline-run/other")),
+            ("sqlite3.connect", (":memory:",)),
+            ("sqlite3.connect", (inside,)),
+        ]
+        self.assertEqual(self.run_stub(allowed=allowed), 0)
+        self.assertEqual(self.files["result.json"]["guard_denials"], [])
+        self.stack.assert_not_called()
