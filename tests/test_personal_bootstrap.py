@@ -131,6 +131,7 @@ def feed_for(monkeypatch, symbol):
     from tradingagents.dataflows import (
         current_statement_cache,
         market_snapshot,
+        personal_identity,
         tushare_market_history,
     )
     from tradingagents.market_history import current_incremental
@@ -147,6 +148,7 @@ def feed_for(monkeypatch, symbol):
     )
     monkeypatch.setattr(market_snapshot, "_coordinator_sleep", feed.wait)
     monkeypatch.setattr(cold, "now", lambda: feed.instant)
+    monkeypatch.setattr(personal_identity, "now", lambda: cold.now())
     monkeypatch.setattr(cold, "post", feed.post)
     monkeypatch.setattr(cold.Session, "wait", lambda session, seconds: feed.wait(seconds))
 
@@ -291,7 +293,13 @@ def test_statement_identity_requires_current_matching_proof(statement_case):
     generic = ProviderSubrequestInstrumentIdentity.from_authoritative(original).identity_revision
     assert statement_identity_revision(original, None) == generic
     stable = statement_identity_revision(original, store)
-    assert stable.startswith("personal-stock-basic-v1:")
+    assert stable == cold.personal_statement_revision(original, store)
+    assert stable == (
+        "personal-stock-basic-v1:2afe3b4be574da93da713c6f281db4628a0f2b46948cb5366f498fd353c9084c"
+    )
+    assert original.provenance.artifact_sha256 == (
+        "dfbf84147cc9c5f543afc3c1a1eab08b0d3732a242795cdd570d852bd18ee682"
+    )
     feed.instant = start - timedelta(seconds=1)
     with pytest.raises(cold.PreparationError, match="personal_identity_unverified"):
         statement_identity_revision(original, store)
@@ -312,6 +320,46 @@ def test_statement_identity_requires_current_matching_proof(statement_case):
     cold.identity(cfg, ticker, feed.instant, session, "synthetic-example")
     changed = _financial_identity(cfg, ticker, None)
     assert statement_identity_revision(changed, store) != stable
+
+
+@pytest.mark.parametrize("field,value", [
+    ("venue", "XSHE"), ("currency", "USD"), ("provider", "other"),
+    ("source_ref", "stock-basic:" + "0" * 64), ("retrieved_at", "2024-02-28T00:00:00Z"),
+    ("artifact_sha256", "0" * 64),
+])
+def test_statement_rejects_mismatched_identity(statement_case, field, value):
+    from tradingagents.budget_readiness import _financial_identity
+    from tradingagents.dataflows.current_tushare_statements import statement_identity_revision
+
+    cfg, ticker, feed, _ = statement_case
+    identity = _financial_identity(cfg, ticker, None)
+    change = {field: value}
+    if field not in {"venue", "currency"}:
+        change = {"provenance": identity.provenance.model_copy(update=change)}
+    with pytest.raises(cold.PreparationError, match="^personal_statement_identity_unverified$"):
+        statement_identity_revision(identity.model_copy(update=change), cfg["personal_store"])
+    assert feed.calls == ["stock_basic"]
+
+
+def test_statement_missing_pin_only_repaired_in_preparation(statement_case):
+    from pathlib import Path
+
+    from tradingagents.budget_readiness import _financial_identity
+    from tradingagents.dataflows.current_tushare_statements import statement_identity_revision
+
+    cfg, ticker, feed, session = statement_case
+    identity = _financial_identity(cfg, ticker, None)
+    pin = Path(cfg["instrument_identity_registry_path"])
+    original = pin.read_bytes()
+    pin.unlink()
+    with pytest.raises(cold.PreparationError, match="^personal_identity_pin_missing$"):
+        statement_identity_revision(identity, cfg["personal_store"])
+    with pytest.raises(cold.PreparationError, match="^personal_identity_pin_missing$"):
+        cold.identity(cfg, ticker, feed.instant)
+    assert not pin.exists()
+    cold.identity(cfg, ticker, feed.instant, session, "synthetic-example")
+    assert pin.read_bytes() == original
+    assert feed.calls == ["stock_basic"]
 
 
 def test_statement_scope_across_preparation_preflight_and_runtime(statement_case, monkeypatch):
@@ -360,6 +408,8 @@ def test_statement_scope_across_preparation_preflight_and_runtime(statement_case
         instrument_identity=identity, config=cfg,
         clock=lambda: feed.instant.astimezone(timezone.utc),
     )
+    generic = current.CurrentTushareStatements(instrument_identity=identity, config=legacy)
+    assert runtime.variant_id != generic.variant_id
     for tool in current.TOOL_ENDPOINTS:
         with pytest.raises(Hit):
             runtime(SimpleNamespace(tool_name=tool, as_of_date=day))

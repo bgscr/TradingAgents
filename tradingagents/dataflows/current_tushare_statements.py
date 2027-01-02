@@ -76,7 +76,7 @@ def statement_identity_revision(identity, personal_store):
     original = ProviderSubrequestInstrumentIdentity.from_authoritative(identity)
     if personal_store is None:
         return original.identity_revision
-    from scripts.personal_bootstrap import personal_statement_revision
+    from tradingagents.dataflows.personal_identity import personal_statement_revision
 
     return personal_statement_revision(identity, personal_store)
 

@@ -1,6 +1,5 @@
 """Personal CURRENT cache preparation. Only the personal CLI uses this route."""
 
-import hashlib
 import http.client
 import json
 import os
@@ -14,7 +13,7 @@ from tempfile import NamedTemporaryFile
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from scripts.personal_full import local_path
+from cli._personal_local import PreparationError, digest_bytes, local_path
 
 BASE = "https://api.waditu.com/dataapi"
 FIELDS = {
@@ -26,14 +25,6 @@ FIELDS = {
 FINANCE = ("balancesheet", "income", "cashflow")
 SUPPLEMENTAL_FINANCE = ("margin_detail", "moneyflow_dc")
 SHARED_FINANCIAL_LIMIT = 3
-
-
-def digest_bytes(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-class PreparationError(ValueError):
-    """Only local diagnostic codes may reach the CLI."""
 
 
 def now():
@@ -452,48 +443,17 @@ class Session:
 
 
 def _identity_projection(store, ticker, instant, session=None, token=None):
-    from tradingagents.dataflows import bank_identity_snapshot as ids
+    from tradingagents.dataflows import bank_identity_snapshot as ids, personal_identity
 
-    query = ids.exact_query(ticker)
-    path = local_path(Path(store) / "identity" / (ticker + ".json"))
-
-    def project(response, stamp):
-        obs = ids.parse_exact_response(response, query, stamp, equity=True)
-        row = ids._rows(obs["partition"])[0]
-        source = digest_bytes(ids.json_bytes(obs))
-        registry = {
-            "schema_version": "1.0",
-            "registry_id": "personal-equity:" + source,
-            "rows": [
-                {
-                    "canonical_symbol": ticker,
-                    "venue": "XSHG" if row["exchange"] == "SSE" else "XSHE",
-                    "instrument_kind": "equity",
-                    "currency": "CNY",
-                    "provenance": {
-                        "provider": "Tushare CURRENT stock_basic",
-                        "source_ref": "stock-basic:" + source,
-                        "retrieved_at": ids.utc_text(stamp),
-                    },
-                }
-            ],
-        }
-        return ids.json_bytes(registry), row, obs
-
-    document = None
-    if path.exists():
-        record = ids.decode_json(ids.read_bound(path, maximum=ids.MAX_RESPONSE_BYTES))
-        stamp = ids.instant(record["observed"])
-        if stamp > instant or digest_bytes(ids.json_bytes(record["response"])) != record["digest"]:
-            raise PreparationError("personal_identity_unverified")
-        if instant - stamp < timedelta(days=1):
-            document, row, obs = project(record["response"], stamp)
-    if document is None:
+    source = personal_identity.PersonalIdentity(store, ticker)
+    projection = source.read(instant)
+    if projection is None:
         if session is None:
             return None
+        query = source.query
         response = session.query(token, "stock_basic", query["params"], query["fields"])
         stamp = now()
-        document, row, obs = project(response, stamp)
+        projection = source.project(response, stamp)
         # Store only verified fields, never server messages, echoed tokens or extra metadata.
         safe = {
             "code": 0,
@@ -504,7 +464,7 @@ def _identity_projection(store, ticker, instant, session=None, token=None):
             },
         }
         write_local(
-            path,
+            source.path,
             ids.json_bytes(
                 {
                     "response": safe,
@@ -513,13 +473,9 @@ def _identity_projection(store, ticker, instant, session=None, token=None):
                 }
             ),
         )
-    digest = digest_bytes(document)
-    pin = local_path(path.with_name(digest + ".registry.json"))
-    if not pin.exists() and session is not None:
-        write_local(pin, document)
-    if not pin.is_file() or ids.read_bound(pin, digest, maximum=16384) != document:
-        raise PreparationError("personal_identity_pin_missing")
-    return pin, digest, row, obs
+    if session is not None and not projection.pin.exists():
+        write_local(projection.pin, projection.document)
+    return projection.verified()
 
 
 def identity(config, ticker, instant, session=None, token=None):
@@ -534,28 +490,9 @@ def identity(config, ticker, instant, session=None, token=None):
 
 
 def personal_statement_revision(identity, store):
-    """Bind the personal raw cache to verified content, keeping time in the evidence."""
-    from tradingagents.dataflows import bank_identity_snapshot as ids
+    from tradingagents.dataflows.personal_identity import personal_statement_revision as revision
 
-    # No session: missing or expired proof cannot initiate a refresh or write a pin.
-    projection = _identity_projection(store, identity.symbol, now())
-    if projection is None:
-        raise PreparationError("personal_statement_identity_unverified")
-    _, digest, row, obs = projection
-    proof = identity.provenance
-    if (
-        proof is None
-        or proof.artifact_sha256 != digest
-        or proof.provider != "Tushare CURRENT stock_basic"
-        or proof.source_ref != "stock-basic:" + digest_bytes(ids.json_bytes(obs))
-        or proof.retrieved_at != obs["partition"]["checked_at"]
-        or identity.venue != {"SSE": "XSHG", "SZSE": "XSHE"}[row["exchange"]]
-        or identity.instrument_kind.value != "equity"
-        or identity.currency != row["curr_type"]
-    ):
-        raise PreparationError("personal_statement_identity_unverified")
-    material = {"query": obs["query"], "row": row, "provider": proof.provider}
-    return "personal-stock-basic-v1:" + digest_bytes(ids.json_bytes(material))
+    return revision(identity, store, instant=now())
 
 
 def frame(response, fields, *, finance=False):
