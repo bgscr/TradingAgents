@@ -366,9 +366,9 @@ def _inspect_financial(config, symbol, end, supplied_identity, issues, checked):
         FINANCIAL_HTTPS_ENDPOINTS,
         NORMALIZER_VERSION,
         TOOL_ENDPOINTS,
+        statement_identity_revision,
     )
     from tradingagents.dataflows.financial_contracts import FinancialStatementType
-    from tradingagents.dataflows.provider_subrequests import ProviderSubrequestInstrumentIdentity
 
     tools = config.get("tool_vendors", {})
     selected = [tool for tool in TOOL_ENDPOINTS if isinstance(tools, dict) and tools.get(tool) == "tushare"]
@@ -390,7 +390,7 @@ def _inspect_financial(config, symbol, end, supplied_identity, issues, checked):
                 or type(age) is not int or not 1 <= age <= 31536000):
             raise _ReadFailure("invalid_cache_scope")
         identity = _financial_identity(config, symbol, supplied_identity)
-        revision = ProviderSubrequestInstrumentIdentity.from_authoritative(identity).identity_revision
+        revision = statement_identity_revision(identity, config.get("personal_store"))
         path = Path(config["data_cache_dir"]) / "current-financial-statements.sqlite3"
         start = date(end.year - 6, 1, 1)
         now = datetime.now(timezone.utc)

@@ -33,6 +33,8 @@ def test_clean_cli_without_config(tmp_path, ticker, canonical):
     root = tmp_path
     source = Path(__file__).resolve().parents[1]
     for name in (
+        "cli/__init__.py",
+        "cli/_personal_local.py",
         "scripts/personal_full.py",
         "scripts/personal_graph.py",
         "scripts/personal_bootstrap.py",

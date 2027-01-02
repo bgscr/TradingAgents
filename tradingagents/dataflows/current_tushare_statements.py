@@ -72,6 +72,15 @@ FINANCIAL_HTTPS_ENDPOINTS = frozenset(
 NORMALIZER_VERSION = "current-tushare-statements-v1"
 
 
+def statement_identity_revision(identity, personal_store):
+    original = ProviderSubrequestInstrumentIdentity.from_authoritative(identity)
+    if personal_store is None:
+        return original.identity_revision
+    from tradingagents.dataflows.personal_identity import personal_statement_revision
+
+    return personal_statement_revision(identity, personal_store)
+
+
 def create_financial_statement_client(endpoint):
     # The real boundary is lazy: a fresh cache hit never discovers credentials.
     from tradingagents.tushare_financial_https import create_client
@@ -99,6 +108,7 @@ class CurrentTushareStatements:
                 "tushare_financial_cache_max_age_seconds",
                 "financial_cache_only",
                 "statement_single_exchange",
+                "personal_store",
             )
         }
         self._max_age_seconds = config.get("tushare_financial_cache_max_age_seconds", 86400)
@@ -123,6 +133,8 @@ class CurrentTushareStatements:
         }
         if self._config["financial_cache_only"] is True:
             binding["cache_only"] = True
+        if self._config["personal_store"] is not None:
+            binding["statement_identity"] = "personal-stock-basic-v1"
         self.variant_id = (
             "current-v1:" + sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
         )
@@ -150,11 +162,22 @@ class CurrentTushareStatements:
                 reason=AcquisitionUnavailableReason.NOT_CONFIGURED, retryable=False
             )
         endpoint = TOOL_ENDPOINTS[request.tool_name]
+        cache_only = self._config["financial_cache_only"] is True
+        store = self._config["personal_store"]
+        try:
+            revision = statement_identity_revision(self._identity, store)
+        except Exception:
+            if store is None or not cache_only:
+                raise
+            from tradingagents.analysis_budget import AnalysisBudgetStopped, active_budget
+
+            budget = active_budget()
+            if budget is not None:
+                budget.stop("financial_cache_unreadable")
+            raise AnalysisBudgetStopped("financial_cache_unreadable") from None
         scope = StatementCacheScope(
             account_scope=self._config["tushare_account_scope_label"],
-            instrument_identity_revision=ProviderSubrequestInstrumentIdentity.from_authoritative(
-                self._identity
-            ).identity_revision,
+            instrument_identity_revision=revision,
             endpoint_id=endpoint,
             transport_identity=sha256(
                 self._config["tushare_financial_https_endpoint"].encode()
@@ -163,7 +186,6 @@ class CurrentTushareStatements:
         )
         start, end = date(request.as_of_date.year - 6, 1, 1), request.as_of_date
         memo_key = (scope.key, start, end)
-        cache_only = self._config["financial_cache_only"] is True
         if cache_only or memo_key not in self._responses:
             cache = CurrentStatementCache(
                 Path(self._config["data_cache_dir"]) / "current-financial-statements.sqlite3",
