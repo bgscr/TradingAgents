@@ -19,6 +19,7 @@ MAX_BYTES = 5 * 1024**2
 MAX_PAGES = 10
 MAX_DECODE_BYTES = 8 * 1024**2
 MAX_XFORMS = 100
+VERIFIED_PYPDF_VERSION = "6.16.2"
 MAX_TEXT = 50_000
 MAX_PAGE_TEXT = 10_000
 CONTRACT = "local-company-announcement-v1"
@@ -167,8 +168,10 @@ def _bounded_decoder():
 
     with ExitStack() as stack:
         try:
-            from pypdf import PdfReader, filters
+            from pypdf import PdfReader, __version__, filters
 
+            # The Do visitor and nested extraction order are version-specific.
+            require(__version__ == VERIFIED_PYPDF_VERSION, "pdf_dependency_contract")
             decoder = filters.decode_stream_data
             require(callable(PdfReader) and callable(decoder), "pdf_dependency_contract")
             _configure_limits(stack, filters)
@@ -225,6 +228,49 @@ def _inspect_objects(reader):
     visit(reader.trailer, 0)
 
 
+def _extract_page(page):
+    """Match each form Do to a normal return, without claiming complete PDF coverage."""
+    from pypdf import PageObject
+    from pypdf.generic import DictionaryObject, NameObject, StreamObject
+
+    class CheckedPage(PageObject):
+        def __init__(self, source):
+            super().__init__(source.pdf)
+            self.update(source)
+            self.owner = source
+            self.pending = 0
+
+        def before(self, operator, operands, *_):
+            if operator != b"Do":
+                return
+            require(len(operands) == 1 and isinstance(operands[0], NameObject), "pdf_parse_rejected")
+            target = self.owner.get_inherited("/Resources")["/XObject"][operands[0]]
+            require(isinstance(target, StreamObject), "pdf_parse_rejected")
+            subtype = target["/Subtype"]
+            require(isinstance(subtype, NameObject) and subtype in ("/Form", "/Image"), "pdf_parse_rejected")
+            if subtype == "/Form":
+                self.pending += 1
+
+        def extract_xform_text(self, xform, *args, **kwargs):
+            # Cycles and over-budget calls never reach this method. Missing or
+            # empty resources skip content, so reject even a paths-only form.
+            resources = _resolve(xform.get("/Resources"))
+            require(isinstance(resources, DictionaryObject) and resources, "pdf_parse_rejected")
+            parent, self.owner = self.owner, xform
+            try:
+                text = super().extract_xform_text(xform, *args, **kwargs)
+                require(type(text) is str, "pdf_parse_rejected")
+                self.pending -= 1
+                return text
+            finally:
+                self.owner = parent
+
+    checked = CheckedPage(page)
+    text = checked.extract_text(extraction_mode="plain", visitor_operand_before=checked.before)
+    require(checked.pending == 0, "pdf_parse_rejected")
+    return text
+
+
 def extract_pdf(raw):
     """Return every text page or reject; caller must enforce the process budget."""
     require(type(raw) is bytes and 0 < len(raw) <= MAX_BYTES, "pdf_size")
@@ -242,7 +288,7 @@ def extract_pdf(raw):
             result = []
             total = 0
             for page in reader.pages:
-                text = page.extract_text(extraction_mode="plain")
+                text = _extract_page(page)
                 check()
                 require(type(text) is str and bool(text.strip()), "pdf_text_unavailable")
                 require(len(text) <= MAX_PAGE_TEXT, "pdf_text_limit")

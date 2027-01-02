@@ -36,6 +36,10 @@ def synthetic_pdf(text=None, pages=1, extra="", stream_extra="", extra_objects=(
         + resources + b"/Font << /F1 3 0 R >> >> /Contents 4 0 R >>"
     ] * pages
     objects += list(extra_objects)
+    return _assemble_pdf(objects)
+
+
+def _assemble_pdf(objects):
     raw, offsets = b"%PDF-1.4\n", [0]
     for i, obj in enumerate(objects, 1):
         offsets.append(len(raw))
@@ -101,18 +105,156 @@ def test_incomplete_decoder_contract_restores_limits(monkeypatch, field):
     assert previous == filters.MAX_DECLARED_STREAM_LENGTH
 
 
-def _pdf_with_nested_form(padding):
-    outer = synthetic_pdf().split(b"stream\n", 1)[1].split(b"\nendstream", 1)[0]
-    packed = zlib.compress(b" " * padding + b"BT /F1 10 Tf 10 20 Td (FORM-REVIEW-ONLY) Tj ET")
-    form = (
+_FORM_TEXT = b"BT /F1 10 Tf 10 20 Td (FORM-REVIEW-ONLY) Tj ET"
+_FONT_RESOURCES = b"<< /Font << /F1 3 0 R >> >>"
+_DO = b" /X Do"
+
+
+def _form(content, resources=_FONT_RESOURCES, *, compressed=True):
+    data = zlib.compress(content) if compressed else content
+    return (
         b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
-        b"/Resources << /Font << /F1 3 0 R >> >> "
-        + f"/Length {len(packed)} /Filter /FlateDecode >>\nstream\n".encode()
-        + packed + b"\nendstream"
+        + (b"/Resources " + resources if resources is not None else b"")
+        + (b" /Filter /FlateDecode" if compressed else b"")
+        + f" /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
     )
+
+
+def _outer_text():
+    return synthetic_pdf().split(b"stream\n", 1)[1].split(b"\nendstream", 1)[0]
+
+
+def _pdf_with_forms(operators, *objects):
     return synthetic_pdf(
-        stream_bytes=outer + b" /X Do", extra_objects=[form], resources=b"/XObject << /X 6 0 R >> "
+        stream_bytes=_outer_text() + operators, extra_objects=objects, resources=b"/XObject << /X 6 0 R >> "
     )
+
+
+def _pdf_with_nested_form(padding):
+    return _pdf_with_forms(_DO, _form(b" " * padding + _FORM_TEXT))
+
+
+def _two_page_forms(second_count):
+    counts = (100, second_count)
+    pages = range(4, 4 + len(counts))
+    first_stream = pages.stop
+    form_id = first_stream + len(counts)
+    kids = " ".join(f"{page} 0 R" for page in pages)
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        (f"<< /Type /Pages /Kids [{kids}] /Count {len(counts)} /Resources << "
+         f"/Font << /F1 3 0 R >> /XObject << /X {form_id} 0 R >> >> >>").encode(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for index in range(len(counts)):
+        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                       + f"/Contents {first_stream + index} 0 R >>".encode())
+    for count in counts:
+        data = _outer_text() + _DO * count
+        objects.append(f"<< /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream")
+    objects.append(_form(_FORM_TEXT, f"{form_id + 1} 0 R".encode(), compressed=False))
+    objects.append(_FONT_RESOURCES)
+    return _assemble_pdf(objects)
+
+
+def test_unverified_pypdf_version_rejected(monkeypatch):
+    import pypdf
+
+    monkeypatch.setattr(pypdf, "__version__", "99.0.0")
+    with pytest.raises(doc.AnnouncementError, match="^pdf_dependency_contract$"):
+        doc.extract_pdf(synthetic_pdf())
+
+
+@pytest.mark.parametrize("count", [99, 100, 101])
+@pytest.mark.parametrize("nested", [False, True])
+def test_form_budget_counts_nested_invocations(count, nested):
+    leaf = _form(_FORM_TEXT)
+    if nested:
+        parent = _form(_DO * (count - 1), b"<< /XObject << /X 7 0 R >> >>")
+        raw = _pdf_with_forms(_DO, parent, leaf)
+    else:
+        raw = _pdf_with_forms(_DO * count, leaf)
+    if count > 100:
+        with pytest.raises(doc.AnnouncementError, match="^pdf_parse_rejected$"):
+            doc.prepare(raw, claims())
+    else:
+        report = doc.prepare(raw, claims())
+        text = report["observed"]["pages"][0]["extracted_text"]
+        assert text.count("FORM-REVIEW-ONLY") == count - int(nested)
+
+
+def test_page_budget_with_inherited_resources_and_uncompressed_form():
+    report = doc.prepare(_two_page_forms(100), claims())
+    assert [p["extracted_text"].count("FORM-REVIEW-ONLY") for p in report["observed"]["pages"]] == [100, 100]
+    with pytest.raises(doc.AnnouncementError, match="^pdf_parse_rejected$"):
+        doc.prepare(_two_page_forms(101), claims())
+
+
+def test_stricter_form_limit_is_respected_and_restored(monkeypatch):
+    from pypdf import _page
+
+    monkeypatch.setattr(_page, "MAX_XFORM_INVOCATIONS_PER_EXTRACTION", 2)
+    assert doc.extract_pdf(_pdf_with_forms(_DO * 2, _form(_FORM_TEXT)))[0].count("FORM-REVIEW-ONLY") == 2
+    assert _page.MAX_XFORM_INVOCATIONS_PER_EXTRACTION == 2
+    with pytest.raises(doc.AnnouncementError, match="^pdf_parse_rejected$"):
+        doc.prepare(_pdf_with_forms(_DO * 3, _form(_FORM_TEXT)), claims())
+    assert _page.MAX_XFORM_INVOCATIONS_PER_EXTRACTION == 2
+
+
+@pytest.mark.parametrize("forms", [
+    [_form(_DO, b"<< /XObject << /X 6 0 R >> >>")],
+    [_form(_DO, b"<< /XObject << /X 7 0 R >> >>"), _form(_DO, b"<< /XObject << /X 6 0 R >> >>")],
+    [_form(b"/Missing Do")],
+    [_form(b"q Q", None)],
+    [_form(_FORM_TEXT, b"<< >>")],
+    [b"<< /Type /XObject /Subtype /Image >>"],
+    [_form(_FORM_TEXT).replace(b"/Subtype /Form", b"/Subtype /Unknown")],
+])
+def test_skipped_or_invalid_form_rejects_valid_outer_labels(forms):
+    with pytest.raises(doc.AnnouncementError, match="^pdf_parse_rejected$"):
+        doc.prepare(_pdf_with_forms(_DO, *forms), claims())
+
+
+@pytest.mark.parametrize("operators", [b" Do", b" /X /X Do", b" (/X) Do"])
+def test_invalid_do_operands_rejected(operators):
+    with pytest.raises(doc.AnnouncementError, match="^pdf_parse_rejected$"):
+        doc.prepare(_pdf_with_forms(operators, _form(_FORM_TEXT)), claims())
+
+
+def test_graphics_and_nested_images_restore_sibling_scope():
+    image = (
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+        b"/BitsPerComponent 8 /Length 1 >>\nstream\nx\nendstream"
+    )
+    # /X is an image inside the form and a form again at the next page-level Do.
+    parent = _form(_DO * 101, b"<< /XObject << /X 7 0 R >> >>")
+    for raw in (_pdf_with_forms(_DO * 2, parent, image), _pdf_with_forms(_DO, _form(b"0 0 m 1 1 l S"))):
+        observed = doc.prepare(raw, claims())["observed"]
+        assert observed["stock_labels"] and observed["date_labels"]
+
+
+def test_non_string_form_return_rejected(monkeypatch):
+    from pypdf import PageObject
+
+    monkeypatch.setattr(PageObject, "extract_xform_text", lambda *args, **kwargs: None)
+    with pytest.raises(doc.AnnouncementError, match="^pdf_parse_rejected$"):
+        doc.prepare(_pdf_with_nested_form(0), claims())
+
+
+@pytest.mark.parametrize("error, code", [
+    (ValueError("synthetic"), "pdf_parse_rejected"),
+    (doc.AnnouncementError("pdf_filter"), "pdf_filter"),
+])
+def test_form_failure_preserves_first_decoder_rejection(monkeypatch, error, code):
+    from pypdf import filters
+
+    def fail(stream):
+        raise error
+
+    monkeypatch.setattr(filters, "decode_stream_data", fail)
+    with pytest.raises(doc.AnnouncementError, match=f"^{code}$"):
+        doc.prepare(_pdf_with_nested_form(0), claims())
+    assert filters.decode_stream_data is fail
 
 
 def test_oversized_form_rejected_despite_valid_outer_labels():
