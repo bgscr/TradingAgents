@@ -8,7 +8,7 @@ import pytest
 
 from scripts import personal_bootstrap as cold, personal_observations as full
 from tests.test_personal_observations import binding, profile
-from tradingagents import margin_balance
+from tradingagents import margin_balance, moneyflow
 from tradingagents.market_history.config import provider_request_authority_config
 from tradingagents.market_history.coordinator import (
     PhysicalAttemptFailure,
@@ -121,6 +121,53 @@ def test_old_empty_does_not_hide_published_rows(tmp_path, monkeypatch, latency):
     assert case.observe() == dict(first, acquisition="coordinator_cache")
     assert case.session.financial_attempts() == 0 and len(case.sends) == 1
     assert old.physical_attempt_count == 1
+
+
+def _margin_amount_window(tmp_path, monkeypatch, rzye):
+    case = MarginWindow(tmp_path, monkeypatch, "600895.SH", "2024-03-01", "2024-03-02T10:00")
+    # Insert the JSON number verbatim so a float conversion cannot lose its scale.
+    raw = (
+        b'{"code":0,"data":{"fields":["rzrqye","rzye","ts_code","trade_date"],'
+        b'"items":[[321,' + rzye + b',"600895.SH","20240301"]]}}'
+    )
+    monkeypatch.setattr(case, "raw", lambda: raw)
+    return case
+
+
+@pytest.mark.parametrize(
+    "rzye,expected",
+    [(b"-0.000000", "0.000000"), (b"-0.0", "0.0"), (b"0", "0"), (b"123.45", "123.45")],
+)
+def test_margin_amount_reuses_cache_across_sessions(tmp_path, monkeypatch, rzye, expected):
+    case = _margin_amount_window(tmp_path, monkeypatch, rzye)
+    first = case.observe()
+    assert first["status"] == "verified" and first["acquisition"] == "account_request"
+    assert first["rzye_yuan"] == expected and case.session.financial_attempts() == 1
+    case.session = case.new_session()
+    assert case.observe() == dict(first, acquisition="coordinator_cache")
+    assert case.session.financial_attempts() == 0 and case.sends == ["margin_detail"]
+
+
+@pytest.mark.parametrize(
+    "rzye,rejection",
+    [(b"-0.000001", "amount_range"), (b"-0.0000000", "amount_precision")],
+)
+def test_invalid_margin_amount_is_not_zero(tmp_path, monkeypatch, rzye, rejection):
+    case = _margin_amount_window(tmp_path, monkeypatch, rzye)
+    with pytest.raises(moneyflow.MoneyflowUnavailable) as exc:
+        margin_balance.decode(case.raw(), case.binding)
+    assert exc.value.rejection == rejection
+    assert case.observe() == {"status": "unverified"}
+    assert case.sends == ["margin_detail"]
+
+
+def test_margin_cache_rejects_signed_zero_without_rewriting_it():
+    bound = binding("2024-03-01")
+    rows = [[bound["trade_date"], "-0.0"]]
+    digest = moneyflow._projection_digest("margin_detail", bound, rows)
+    result = (rows, digest, "2024-03-02T02:00:00+00:00")
+    assert margin_balance.cached_receipt_time(result, bound) is None
+    assert rows == [["2024-03-01", "-0.0"]]
 
 
 @pytest.mark.parametrize("positive", [False, True])

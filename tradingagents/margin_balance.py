@@ -78,9 +78,10 @@ def _require_active_snapshot(state):
 
 def _amount(value):
     number = shared._amount(value)
-    if Decimal(number) < 0:
+    amount = Decimal(number)
+    if amount < 0:
         shared._reject("amount_range")
-    return number
+    return number.removeprefix("-") if amount.is_zero() else number
 
 
 def cached_receipt_time(result, binding):
