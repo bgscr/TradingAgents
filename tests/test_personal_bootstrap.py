@@ -773,6 +773,153 @@ def test_real_transport_fixed_origin_without_retry(monkeypatch, status):
     assert calls == ["record", "post", "closed"]
 
 
+def _fixed_length_response(raw, extra):
+    from http.client import HTTPResponse
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(raw) + extra}\r\n\r\n".encode()
+    response = HTTPResponse(SimpleNamespace(makefile=lambda mode: BytesIO(header + raw)))
+    response.begin()
+    return response
+
+
+@pytest.mark.parametrize(
+    "target,prior",
+    [
+        ("stock_basic", []),
+        ("daily", ["stock_basic", "trade_cal"]),
+        ("balancesheet", ["stock_basic", "trade_cal", "daily", "adj_factor", "suspend_d"]),
+    ],
+)
+@pytest.mark.parametrize(
+    "status,raw,expected,options,missing_bytes",
+    [
+        (401, b"", "tushare_http_401", [], None),
+        (403, b"", "tushare_http_403", [], None),
+        (429, b"", "tushare_http_429", [], None),
+        (200, b'{"code":2002,"msg":"private-marker"}', "tushare_permission_2002", [], None),
+        (200, b'{"code":2002}', "tushare_permission_2002", [], 0),
+        (200, b'{"code":2002}', None, [], 1),
+        (200, b'{"code":"2002"}', None, [], None),
+        (200, b'{"code":2002.0}', None, [], None),
+        (200, b'{"code":0,"code":2002}', None, [], None),
+        (200, b'{"code":2002,"code":0}', None, [], None),
+        (200, b'{"code":2002', None, [], None),
+        (200, b'{"code":-1,"msg":"2002 private-marker"}', None, [], None),
+        (500, b'{"code":2002}', None, [], None),
+        (429.0, b"", None, [], None),
+        (None, b"", None, [], None),
+        (403, b"", None, ["--basic"], None),
+    ],
+)
+def test_core_rejection_receipt(
+    tmp_path, monkeypatch, capsys, target, prior, status, raw, expected, options, missing_bytes
+):
+    import io
+    import json
+    from types import SimpleNamespace
+
+    from scripts import personal_full
+
+    fixed_responses = []
+    post = cold.post
+    feed = feed_for(monkeypatch, "000001.SZ")
+    monkeypatch.setattr(personal_full, "ROOT", tmp_path)
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            self.sock = SimpleNamespace(settimeout=lambda t: None)
+
+        def request(self, method, path, **kwargs):
+            assert method == "POST" and path == "/dataapi/" + target
+            feed.calls.append(target)
+            if status is None:
+                raise TimeoutError("private-marker")
+
+        def getresponse(self):
+            if missing_bytes is not None:
+                response = _fixed_length_response(raw, missing_bytes)
+                fixed_responses.append(response)
+                return response
+            return SimpleNamespace(
+                status=status, read1=io.BytesIO(raw).read, getheader=lambda *args: "2"
+            )
+
+        def close(self):
+            pass
+
+    def dispatch(token, endpoint, *args):
+        return (post if endpoint == target else feed.post)(token, endpoint, *args)
+
+    monkeypatch.setattr(cold.http.client, "HTTPSConnection", Connection)
+    monkeypatch.setattr(cold, "post", dispatch)
+    assert personal_full.main(["--ticker", "000001.SZ", "--run", *options]) == 2
+    if missing_bytes is not None:
+        assert [response.length for response in fixed_responses] == [missing_bytes]
+    captured = capsys.readouterr()
+    receipt = json.loads(captured.out)
+    for marker in ("private-marker", "synthetic-example"):
+        assert marker not in captured.out + captured.err
+    assert receipt["status"] == "preparation_failed" and not receipt["report_written"]
+    assert receipt["stage"] == target and receipt["rating_status"] == "unavailable"
+    finance = target == "balancesheet"
+    assert receipt["error"] == (
+        "financial_coverage_unavailable" if finance else "personal_preparation_unavailable"
+    )
+    assert ("preparation_diagnostic" in receipt) == (expected is not None)
+    assert receipt.get("preparation_diagnostic") == expected
+    assert "market_empty" not in receipt
+    assert feed.calls == [*prior, target]
+    assert receipt["preparation_attempts"] == dict.fromkeys(feed.calls, 1)
+    assert receipt["data_attempts"] == receipt["admitted_attempts"] == len(feed.calls)
+    assert receipt["model_attempts"] == 0 and receipt["financial_attempts"] == int(finance)
+    out = tmp_path / "reports/personal" / receipt["run_id"] / "status.json"
+    assert json.loads(out.read_bytes()) == receipt
+
+
+@pytest.mark.parametrize(
+    "fault,error",
+    [
+        ("wrong_day", "market_response_scope_mismatch"),
+        ("wrong_statement_date", "financial_coverage_unavailable"),
+        ("truncated", "financial_coverage_unavailable"),
+        ("cache", "statement_cache_unverified"),
+        ("gaps", "disjoint_statement_gaps"),
+        ("budget", "personal_attempt_limit"),
+    ],
+)
+def test_local_failure_has_no_provider_diagnostic(tmp_path, monkeypatch, capsys, fault, error):
+    import json
+
+    from scripts import personal_full
+    from tradingagents.dataflows import current_statement_cache as cache
+
+    feed = feed_for(monkeypatch, "000001.SZ")
+    feed.fault = fault
+    if fault == "budget":
+        hydrate = cold.hydrate
+
+        def exhausted(config, ticker, token, session):
+            session.maximum = 0
+            return hydrate(config, ticker, token, session)
+
+        monkeypatch.setattr(cold, "hydrate", exhausted)
+    if fault == "cache":
+        monkeypatch.setattr(cache.CurrentStatementCache, "_load", lambda *a: ([], "cache_corrupt"))
+    if fault == "gaps":
+        monkeypatch.setattr(cache, "_gaps", lambda start, end, covered: [(start, start), (end, end)])
+    monkeypatch.setattr(personal_full, "ROOT", tmp_path)
+    assert personal_full.main(["--ticker", "000001.SZ", "--run"]) == 2
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["error"] == error and "preparation_diagnostic" not in receipt
+    assert receipt["model_attempts"] == 0
+    if fault == "budget":
+        assert receipt["admitted_attempts"] == 0 and not feed.calls
+    if fault in ("cache", "gaps"):
+        assert receipt["financial_attempts"] == 0 and not set(feed.calls).intersection(cold.FINANCE)
+
+
 def test_request_scope_before_reservation(tmp_path):
     import time
     from datetime import date
@@ -908,6 +1055,7 @@ def test_setup_failure_before_physical_send_is_zero(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(personal_full, "ROOT", tmp_path)
     assert personal_full.main(["--ticker", "600895.SH", "--run"]) == 2
     receipt = json.loads(capsys.readouterr().out)
+    assert "preparation_diagnostic" not in receipt
     assert (
         receipt["stage"] == "stock_basic" and receipt["admitted_attempts"] == 0 and not feed.calls
     )

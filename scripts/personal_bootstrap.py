@@ -9,6 +9,7 @@ import ssl
 import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
@@ -105,6 +106,29 @@ def write_local(path, raw):
     os.replace(out.name, path)
 
 
+class _Diagnostic(Enum):
+    HTTP_401 = "tushare_http_401"
+    HTTP_403 = "tushare_http_403"
+    HTTP_429 = "tushare_http_429"
+    PERMISSION = "tushare_permission_2002"
+
+
+class _ProviderRejection(PreparationError):
+    def __init__(self, code, diagnostic: _Diagnostic):
+        super().__init__(code)
+        self._preparation_diagnostic = diagnostic
+
+
+def preparation_diagnostic(error):
+    from tradingagents.market_history.coordinator import PhysicalAttemptBudgetExhausted
+
+    if type(error) in (_ProviderRejection, PhysicalAttemptBudgetExhausted):
+        diagnostic = getattr(error, "_preparation_diagnostic", None)
+        if type(diagnostic) is _Diagnostic:
+            return diagnostic
+    return None
+
+
 def post(token, endpoint, params, fields, remaining, admit):
     """One POST, fixed TLS origin, bounded streaming read. Never include upstream text in errors."""
     from tradingagents.dataflows.bank_identity_snapshot import decode_json
@@ -150,13 +174,16 @@ def post(token, endpoint, params, fields, remaining, admit):
         if response.status == 429:
             from tradingagents.tushare_financial_https import _retry_after_seconds
 
-            raise PhysicalAttemptFailure(
+            failure = PhysicalAttemptFailure(
                 outcome=PhysicalAttemptOutcome.RATE_LIMITED,
                 retryable=False,
                 status_code=429,
                 retry_after_seconds=_retry_after_seconds(response.getheader("Retry-After", "")),
                 error_code="personal_rate_limited",
             )
+            if type(response.status) is int and endpoint not in SUPPLEMENTAL_FINANCE:
+                failure._preparation_diagnostic = _Diagnostic.HTTP_429
+            raise failure
         if endpoint in SUPPLEMENTAL_FINANCE and response.status in (401, 403):
             raise PhysicalAttemptFailure(
                 outcome=PhysicalAttemptOutcome.AUTHENTICATION
@@ -169,6 +196,9 @@ def post(token, endpoint, params, fields, remaining, admit):
                 else "margin_access_rejected",
             )
         if response.status != 200:
+            if type(response.status) is int and response.status in (401, 403):
+                diagnostic = _Diagnostic.HTTP_401 if response.status == 401 else _Diagnostic.HTTP_403
+                raise _ProviderRejection("provider_http_rejected", diagnostic)
             raise PreparationError("provider_http_rejected")
         raw = bytearray()
         # A server may close after headers, detaching its socket from HTTPConnection.
@@ -186,7 +216,14 @@ def post(token, endpoint, params, fields, remaining, admit):
         if endpoint in SUPPLEMENTAL_FINANCE:
             return bytes(raw)  # Preserve numeric tokens for the source-specific decimal decoders.
         result = decode_json(bytes(raw))
-        if type(result) is not dict or type(result.get("code")) is not int or result["code"] != 0:
+        if type(result) is not dict or type(result.get("code")) is not int:
+            raise PreparationError("provider_business_rejected")
+        if result["code"] != 0:
+            if type(response.status) is int and result["code"] == 2002:
+                # read1() can reach EOF before the declared Content-Length is exhausted.
+                unread = getattr(response, "length", None)
+                if unread is None or (type(unread) is int and unread == 0):
+                    raise _ProviderRejection("provider_business_rejected", _Diagnostic.PERMISSION)
             raise PreparationError("provider_business_rejected")
         return result
     finally:
@@ -317,6 +354,9 @@ class Session:
 
     def query(self, token, endpoint, params, fields, *, observation_binding=None):
         from tradingagents.market_history.coordinator import (
+            PhysicalAttemptBudgetExhausted,
+            PhysicalAttemptFailure,
+            PhysicalAttemptOutcome,
             ProviderRequestCoordinator,
             RequestPriority,
         )
@@ -377,16 +417,20 @@ class Session:
             record_active_physical_attempt_io()
             self.counts[endpoint] = 1
 
+        # The coordinator sanitizes ordinary exceptions. Retain only a local enum per call.
+        observed = None
+
         def send():
-            raw = post(token, endpoint, params, fields, self.remaining, admit)
+            nonlocal observed
+            try:
+                raw = post(token, endpoint, params, fields, self.remaining, admit)
+            except _ProviderRejection as error:
+                observed = preparation_diagnostic(error)
+                raise
             if endpoint == "moneyflow_dc":
                 return personal_dc_ratio.project(raw, observation_binding)
             if endpoint == "margin_detail":
                 from scripts.personal_observations import project_margin
-                from tradingagents.market_history.coordinator import (
-                    PhysicalAttemptFailure,
-                    PhysicalAttemptOutcome,
-                )
                 from tradingagents.moneyflow import MoneyflowUnavailable
 
                 try:
@@ -448,6 +492,28 @@ class Session:
                 )
             except MarginCacheHit as hit:
                 return hit.value
+            except PhysicalAttemptBudgetExhausted as error:
+                failure = error.failure
+                if (
+                    endpoint not in SUPPLEMENTAL_FINANCE
+                    and self.counts.get(endpoint) == 1
+                    and error.physical_attempt_count == 1
+                    and type(failure) is PhysicalAttemptFailure
+                ):
+                    if (
+                        failure.outcome is PhysicalAttemptOutcome.RATE_LIMITED
+                        and failure.status_code == 429
+                        and failure.error_code == "personal_rate_limited"
+                        and getattr(failure, "_preparation_diagnostic", None) is _Diagnostic.HTTP_429
+                    ):
+                        error._preparation_diagnostic = _Diagnostic.HTTP_429
+                    elif (
+                        observed is not None
+                        and failure.outcome is PhysicalAttemptOutcome.PROVIDER_ERROR
+                        and failure.error_code == "unhandled_transport_exception"
+                    ):
+                        error._preparation_diagnostic = observed
+                raise
             return result.value
 
 
@@ -782,6 +848,9 @@ def prepare_statements(config, ticker, day, token, session):
             raise PreparationError("disjoint_statement_gaps")
         result = cache.read_through(scope, start, day, stamp, acquire)
         if result.failure or result.cache_failure or result.missing_ranges or result.stale_ranges:
+            diagnostic = preparation_diagnostic(result.failure)
+            if diagnostic is not None:
+                raise _ProviderRejection("financial_coverage_unavailable", diagnostic)
             raise PreparationError("financial_coverage_unavailable")
 
 
