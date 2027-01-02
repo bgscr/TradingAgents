@@ -8,11 +8,58 @@ an environment flag or a CLI option. Ordinary pytest does not use this policy.
 """
 
 from collections.abc import Mapping
+from enum import Enum, auto
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
 
 _PYTEST_ARGS = ("-p", "no:cacheprovider", "-m", "not live and not installed_release")
+
+
+class OfflineTestGroup(Enum):
+    """Controller-only choices. A focused run confers no release or CURRENT evidence."""
+
+    FULL = auto()
+    NEWS_TIME = auto()
+    NEWS_DIAGNOSTIC = auto()
+    NEWS_DIAGNOSTIC_STARTUP = auto()
+    MEMORY = auto()
+    MEMORY_GRAPH = auto()
+    MEMORY_CONCURRENCY = auto()
+    OFFLINE_SUPERVISOR = auto()
+
+
+def _selectors_for(group: OfflineTestGroup) -> tuple[str, ...]:
+    # Never convert caller input, even an enum's value, to a pytest argument.
+    if group is OfflineTestGroup.FULL:
+        return ()
+    if group is OfflineTestGroup.NEWS_TIME:
+        # The first module belongs to the reviewed candidate, not the base tree.
+        return (
+            "tests/test_full_evidence_time.py",
+            "tests/test_review_publication_and_preflight.py",
+        )
+    if group is OfflineTestGroup.NEWS_DIAGNOSTIC:
+        return (
+            "tests/test_news_diagnostic.py",
+            "tests/test_news_diagnostic_capture_boundaries.py",
+            "tests/test_news_diagnostic_scoped_capture.py",
+            "tests/test_news_diagnostic_arguments.py",
+        )
+    if group is OfflineTestGroup.NEWS_DIAGNOSTIC_STARTUP:
+        return ("tests/test_news_diagnostic_startup.py",)
+    if group is OfflineTestGroup.MEMORY:
+        return ("tests/test_memory_framing.py", "tests/test_memory_log.py")
+    if group is OfflineTestGroup.MEMORY_GRAPH:
+        return (
+            "tests/test_decision_graph_v2.py::test_public_propagate_publishes_audited_signal_and_memory",
+            "tests/test_personal_graph_config.py",
+        )
+    if group is OfflineTestGroup.MEMORY_CONCURRENCY:
+        return ("tests/test_memory_concurrency.py",)
+    if group is OfflineTestGroup.OFFLINE_SUPERVISOR:
+        return ("tests/test_offline_test_policy.py", "tests/test_offline_test_supervisor.py")
+    raise ValueError("unknown offline test group")
 
 
 class IsolationMonitor(Protocol):
@@ -37,7 +84,14 @@ class IsolationMonitor(Protocol):
 class OfflineTestPlan:
     """Prepare one run before importing pytest or the application."""
 
-    def __init__(self, root: Path, *, monitor: IsolationMonitor | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        monitor: IsolationMonitor | None = None,
+        group: OfflineTestGroup = OfflineTestGroup.FULL,
+    ) -> None:
+        selectors = _selectors_for(group)
         if (
             not isinstance(root, Path)
             or not root.is_absolute()
@@ -57,7 +111,7 @@ class OfflineTestPlan:
 
         self._root = root
         self._monitor: IsolationMonitor | None = monitor
-        self.pytest_args = _PYTEST_ARGS
+        self.pytest_args = _PYTEST_ARGS + selectors
         home = str(root / "home")
         temp = str(root / "tmp")
         project = root / "project"
