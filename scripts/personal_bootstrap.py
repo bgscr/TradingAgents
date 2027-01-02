@@ -544,6 +544,30 @@ def frame(response, fields, *, finance=False):
     return value
 
 
+class EmptyMarketResponse(PreparationError):
+    """Report when we checked a validated empty table, never why it was empty."""
+
+    def __init__(self, endpoint, day, checked_at, *, has_message):
+        super().__init__("stock_close_unavailable")
+        local = checked_at.astimezone(ZoneInfo("Asia/Shanghai"))
+        if has_message:
+            reason = "empty_with_unverified_message"
+        elif endpoint == "adj_factor":
+            reason = "adj_factor_empty"
+        # Tushare daily docs 27 and 108 give 15-16 and 15-17 respectively.
+        elif local.date() == day and 15 <= local.hour < 17:
+            reason = "daily_empty_in_update_window"
+        elif local.date() > day or (local.date() == day and local.hour >= 17):
+            reason = "daily_empty_after_update_window"
+        else:
+            reason = "daily_empty"
+        self.detail = {
+            "exchange_session": day.isoformat(),
+            "checked_at": local.isoformat(),
+            "reason": reason,
+        }
+
+
 def prepare_market(config, ticker, token, session, listed):
     from dateutil.relativedelta import relativedelta
 
@@ -635,11 +659,12 @@ def prepare_market(config, ticker, token, session, listed):
                 params = dict(day_params)
                 if endpoint == "adj_factor":
                     params.update(start_date=factor_start.strftime("%Y%m%d"))
-                value = frame(
-                    session.query(token, endpoint, params, FIELDS[endpoint]), FIELDS[endpoint]
-                )
+                response = session.query(token, endpoint, params, FIELDS[endpoint])
+                value = frame(response, FIELDS[endpoint])
                 if endpoint in {"daily", "adj_factor"} and value.empty:
-                    raise PreparationError("stock_close_unavailable")
+                    raise EmptyMarketResponse(
+                        endpoint, day, now(), has_message=response.get("msg") not in (None, "")
+                    )
                 for row in value.to_dict("records"):
                     if (
                         row["ts_code"] != code

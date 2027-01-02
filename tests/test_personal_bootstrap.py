@@ -84,6 +84,14 @@ class SyntheticFeed:
                 "adj_factor": [[self.symbol, "20240229", "1"]],
                 "suspend_d": [],
             }[endpoint]
+            if self.fault == "empty_" + endpoint:
+                items = []
+            if endpoint == "daily" and self.fault in {"empty_message", "partial_daily"}:
+                return {
+                    "code": 0,
+                    "msg": "private marker" if self.fault == "empty_message" else "",
+                    "data": {"fields": columns, "items": [], "has_more": self.fault == "partial_daily"},
+                }
             if self.fault == "wrong_day" and endpoint == "daily":
                 items[0][1] = "20240228"
         else:
@@ -177,10 +185,58 @@ def feed_for(monkeypatch, symbol):
 
 
 @pytest.mark.parametrize(
+    "endpoint,session,instant,has_message,expected",
+    [
+        ("daily", "2027-01-04", "2027-01-04T06:59:59+00:00", False, "daily_empty"),
+        ("daily", "2027-01-04", "2027-01-04T07:00:00+00:00", False,
+         "daily_empty_in_update_window"),
+        ("daily", "2027-01-04", "2027-01-04T07:59:59+00:00", False,
+         "daily_empty_in_update_window"),
+        ("daily", "2027-01-04", "2027-01-04T08:00:00+00:00", False,
+         "daily_empty_in_update_window"),
+        ("daily", "2027-01-04", "2027-01-04T08:59:59.999999+00:00", False,
+         "daily_empty_in_update_window"),
+        ("daily", "2027-01-04", "2027-01-04T09:00:00+00:00", False,
+         "daily_empty_after_update_window"),
+        ("daily", "2027-01-04", "2027-01-04T16:00:00+00:00", False,
+         "daily_empty_after_update_window"),
+        ("daily", "2027-01-04", "2027-01-05T07:30:00+00:00", False,
+         "daily_empty_after_update_window"),
+        ("daily", "2026-12-31", "2027-01-01T15:05:00+08:00", False,
+         "daily_empty_after_update_window"),
+        ("daily", "2026-12-31", "2027-01-04T14:59:59+08:00", False,
+         "daily_empty_after_update_window"),
+        ("adj_factor", "2027-01-04", "2027-01-04T15:33:01+08:00", False, "adj_factor_empty"),
+        ("adj_factor", "2027-01-04", "2027-01-04T17:33:01+08:00", False, "adj_factor_empty"),
+        ("daily", "2027-01-04", "2027-01-04T15:33:01+08:00", True,
+         "empty_with_unverified_message"),
+        ("adj_factor", "2027-01-04", "2027-01-04T15:33:01+08:00", True,
+         "empty_with_unverified_message"),
+    ],
+)
+def test_empty_market_response(endpoint, session, instant, has_message, expected):
+    day = datetime.fromisoformat(session).date()
+    checked = datetime.fromisoformat(instant)
+    error = cold.EmptyMarketResponse(endpoint, day, checked, has_message=has_message)
+    assert isinstance(error, cold.PreparationError)
+    assert str(error) == "stock_close_unavailable"
+    assert error.detail == {
+        "exchange_session": session,
+        "checked_at": checked.astimezone(timezone(timedelta(hours=8))).isoformat(),
+        "reason": expected,
+    }
+
+
+@pytest.mark.parametrize(
     "fault,last",
     [
         ("wrong_identity", "stock_basic"),
         ("wrong_day", "daily"),
+        ("empty_daily", "daily"),
+        ("empty_adj_factor", "adj_factor"),
+        ("empty_message", "daily"),
+        ("partial_daily", "daily"),
+        ("daily", "daily"),
         ("calendar_gap", "trade_cal"),
         ("truncated", "income"),
         ("balancesheet", "balancesheet"),
@@ -198,6 +254,22 @@ def test_bad_input_stops_before_model(tmp_path, monkeypatch, capsys, fault, last
     assert personal_full.main(["--ticker", "000001.SZ", "--run"]) == 2
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["status"] == "preparation_failed" and not receipt["report_written"]
+    reasons = {
+        "empty_daily": "daily_empty_in_update_window",
+        "empty_adj_factor": "adj_factor_empty",
+        "empty_message": "empty_with_unverified_message",
+    }
+    if fault in reasons:
+        assert receipt["error"] == "stock_close_unavailable" and receipt["stage"] == last
+        assert receipt["market_empty"] == {
+            "exchange_session": "2024-02-29",
+            "checked_at": feed.instant.isoformat(),
+            "reason": reasons[fault],
+        }
+    else:
+        assert "market_empty" not in receipt
+    assert "private marker" not in json.dumps(receipt)
+    assert receipt["model_attempts"] == 0
     assert feed.calls[-1] == last and list(dict.fromkeys(feed.calls)) == feed.calls
     assert sum(receipt["preparation_attempts"].values()) == len(feed.calls)
     assert sum(1 for e in feed.calls if e in cold.FINANCE) <= 3
