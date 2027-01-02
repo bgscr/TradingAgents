@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 
+from tradingagents.evidence import AcquisitionUnavailableReason, SourceAcquisitionUnavailable
 from tradingagents.evidence_diagnostics import (
     DIAGNOSTIC_LABELS,
     NEWS_DIAGNOSTIC_LABELS,
@@ -483,7 +484,17 @@ def evidence_diagnostic_markdown(evidence, language):
         item for item in evidence.claim_validations if item.status.value == "unsupported"
     ]
     news_codes = news_diagnostic_codes(evidence.acquisition_outcomes)
-    if not unavailable and not unsupported and not news_codes:
+    # An attempt can explain a gap without identifying any particular evidence source.
+    index_only = any(
+        isinstance(outcome, SourceAcquisitionUnavailable)
+        and outcome.provider == "akshare"
+        and outcome.capability in {"sentiment_news", "get_news"}
+        and outcome.outcome == "unavailable"
+        and outcome.reason is AcquisitionUnavailableReason.NO_DATA
+        and outcome.error_code == "personal_news_index_only"
+        for outcome in evidence.acquisition_outcomes
+    )
+    if not unavailable and not unsupported and not news_codes and not index_only:
         return ""
     lines = [
         "## 证据缺口与未支持主张" if chinese else "## Evidence gaps and unsupported claims",
@@ -549,7 +560,7 @@ def evidence_diagnostic_markdown(evidence, language):
 
                 lines.extend(comparison_markdown(bound_comparison(
                     validation, evidence.source_facts, evidence.source_artifacts), chinese=chinese))
-    if news_codes:
+    if news_codes or index_only:
         lines += [
             "",
             "## 新闻采集范围与限制" if chinese else "## News acquisition scope and limits",
@@ -562,4 +573,13 @@ def evidence_diagnostic_markdown(evidence, language):
             f"- `{code}`: {NEWS_DIAGNOSTIC_LABELS[code][int(chinese)]}."
             for code in news_codes
         )
+        if index_only:
+            lines.append(
+                "- `news_index_only`：一次新闻采集仅核验了索引链接和标注时间，未取得正文。"
+                "据此无法确认事件、判断情绪或证明历史覆盖完整。该索引不计入证据覆盖率。"
+                if chinese else
+                "- `news_index_only`: One news acquisition attempt verified only index links "
+                "and listed timestamps. It returned no article text and cannot establish events, "
+                "sentiment or complete historical coverage. The index does not count toward evidence coverage."
+            )
     return "\n".join(lines) + "\n"
