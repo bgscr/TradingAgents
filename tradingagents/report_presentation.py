@@ -93,6 +93,24 @@ def _exact_percent(value):
     return f"{Decimal((sign, digits, exponent + 2))}%"
 
 
+def _personal_source_notes(selected_sources, chinese):
+    lines = []
+    if "news" in selected_sources:
+        lines.append("发行人新闻正文未核验。" if chinese else "Issuer news article bodies were unverified.")
+    pending = []
+    if "margin_balance" in selected_sources:
+        pending.append("融资余额在报告发布时尚未核验。" if chinese else
+                       "Financing balance was unverified at publication.")
+    if "eastmoney_fundflow_ratio" in selected_sources:
+        pending.append("东财资金流占比在报告发布时尚未核验。" if chinese else
+                       "Eastmoney flow ratio was unverified at publication.")
+    if pending:
+        pending.append("补充核验的最终状态见本次运行目录的 `status.json`。" if chinese else
+                       "See `status.json` in the run directory for the final supplemental status.")
+        lines.append((" " if not chinese else "").join(pending))
+    return lines
+
+
 def decision_scope_markdown(state, decision, evidence, language):
     """Explain the gated rule scope, without changing or inferring a direction."""
     chinese = is_chinese(language)
@@ -101,6 +119,9 @@ def decision_scope_markdown(state, decision, evidence, language):
     if decision is None:
         lines.append("本次未形成经验证的交易决定；辅助建议不能替代缺失的决定依据。无法自动比较评级。"
                      if chinese else "No validated trading decision was produced. Advisory suggestions cannot replace missing decision evidence; ratings cannot be compared automatically.")
+        selected_sources = state.get("personal_report_sources") if isinstance(state, dict) else None
+        if isinstance(selected_sources, tuple) and all(isinstance(item, str) for item in selected_sources):
+            lines.extend(_personal_source_notes(selected_sources, chinese))
         return "\n".join(lines) + "\n"
     rating = decision.rating.value
     lines.append(f"**规则评级：{_RATING_ZH[rating]}。** 由通过门禁的确定性规则授权，不是所有分析员意见的综合投票。"
@@ -156,19 +177,7 @@ def decision_scope_markdown(state, decision, evidence, language):
                      if chinese else "Decision facts cannot be reconciled with this display input; automatic comparison is unavailable, and commentary cannot fill the gap.")
     selected_sources = state.get("personal_report_sources")
     if isinstance(selected_sources, tuple):
-        if "news" in selected_sources:
-            lines.append("发行人新闻正文未核验。" if chinese else "Issuer news article bodies were unverified.")
-        pending = []
-        if "margin_balance" in selected_sources:
-            pending.append("融资余额在报告发布时尚未核验。" if chinese else
-                           "Financing balance was unverified at publication.")
-        if "eastmoney_fundflow_ratio" in selected_sources:
-            pending.append("东财资金流占比在报告发布时尚未核验。" if chinese else
-                           "Eastmoney flow ratio was unverified at publication.")
-        if pending:
-            pending.append("补充核验的最终状态见本次运行目录的 `status.json`。" if chinese else
-                           "See `status.json` in the run directory for the final supplemental status.")
-            lines.append((" " if not chinese else "").join(pending))
+        lines.extend(_personal_source_notes(selected_sources, chinese))
     debate = state.get("investment_debate_state")
     research = debate.get("judge_decision") if isinstance(debate, dict) else None
     research = research or state.get("investment_plan")
