@@ -831,6 +831,14 @@ def test_graph_insufficient_history_has_no_rating(tmp_path, monkeypatch, capsys)
     assert code == 3 and receipt["outcome"] == "analysis_outcome", receipt
     assert receipt["rating_status"] == "no_rating" and receipt["report_written"]
     assert receipt["full_data_acceptance"] == "unverified" and receipt["financial_attempts"] == 3
+    run_dir = tmp_path / "reports" / "personal" / receipt["run_id"]
+    report = (run_dir / receipt["report_relative_path"]).read_text(encoding="utf-8")
+    scope, heading, _ = report.partition("# 非方向性分析结果")
+    assert heading and "## 先读：评级依据与辅助建议" in scope
+    assert "本次未形成经验证的交易决定" in scope and "规则评级" not in scope
+    assert "发行人新闻正文未核验。" in scope
+    assert "融资余额在报告发布时尚未核验。东财资金流占比在报告发布时尚未核验。" in scope
+    assert scope.count("`status.json`") == 1
 
 
 def test_graph_transport_rejects_other_stock_and_future_dates(monkeypatch):

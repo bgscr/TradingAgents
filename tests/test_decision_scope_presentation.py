@@ -113,6 +113,54 @@ def test_no_evidence_or_no_decision_cannot_invent_comparison_or_hold():
     assert "持有" not in text
 
 
+@pytest.mark.parametrize("language", ["Chinese", "English"])
+@pytest.mark.parametrize("sources,news,margin,ratio", [
+    ((), False, False, False),
+    (("news",), True, False, False),
+    (("margin_balance",), False, True, False),
+    (("eastmoney_fundflow_ratio",), False, False, True),
+    (("news", "margin_balance"), True, True, False),
+    (("eastmoney_fundflow_ratio", "news"), True, False, True),
+    (("margin_balance", "eastmoney_fundflow_ratio"), False, True, True),
+    (("news", "margin_balance", "eastmoney_fundflow_ratio"), True, True, True),
+    (("unknown",), False, False, False),
+    (None, False, False, False),
+    ("news", False, False, False),
+    (["margin_balance"], False, False, False),
+    ({"eastmoney_fundflow_ratio": True}, False, False, False),
+    (("news", 1), False, False, False),
+])
+def test_no_decision_only_adds_selected_source_notes(language, sources, news, margin, ratio):
+    state = {"personal_report_sources": sources, "investment_plan": "Buy Hold Sell"}
+    before = copy.deepcopy(state)
+    if language == "Chinese":
+        original = (
+            "## 先读：评级依据与辅助建议\n\n"
+            "本次未形成经验证的交易决定；辅助建议不能替代缺失的决定依据。无法自动比较评级。\n"
+        )
+        news_note = "发行人新闻正文未核验。\n"
+        margin_note = "融资余额在报告发布时尚未核验。"
+        ratio_note = "东财资金流占比在报告发布时尚未核验。"
+        status_note = "补充核验的最终状态见本次运行目录的 `status.json`。\n"
+    else:
+        original = (
+            "## Read first: rule scope and advisory suggestions\n\n"
+            "No validated trading decision was produced. Advisory suggestions cannot replace "
+            "missing decision evidence; ratings cannot be compared automatically.\n"
+        )
+        news_note = "Issuer news article bodies were unverified.\n"
+        margin_note = "Financing balance was unverified at publication. "
+        ratio_note = "Eastmoney flow ratio was unverified at publication. "
+        status_note = "See `status.json` in the run directory for the final supplemental status.\n"
+    expected = original + (news_note if news else "")
+    expected += (margin_note if margin else "") + (ratio_note if ratio else "")
+    if margin or ratio:
+        expected += status_note
+    assert decision_scope_markdown({}, None, None, language) == original
+    assert decision_scope_markdown(state, None, None, language) == expected
+    assert state == before
+
+
 def test_price_rule_scope_is_limited_to_its_bound_fact():
     # Synthetic contract transformation exercises display only, not admission.
     state = state_with_suggestions()
