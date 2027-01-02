@@ -390,9 +390,13 @@ def main(argv=None):
                     bootstrap.identity(config, result["ticker"], bootstrap.now())
                 result = check(args.ticker.upper(), config, keys, bootstrap.now())
             except Exception as exc:
+                diagnostic = None
+                if args.run and not args.basic and session is not None:
+                    diagnostic = bootstrap.preparation_diagnostic(exc)
                 receipt = {
                     "mode": "personal_research",
                     "ticker": result["ticker"],
+                    **({"preparation_diagnostic": diagnostic.value} if diagnostic else {}),
                     "status": "preparation_failed",
                     "error": str(exc)
                     if isinstance(exc, bootstrap.PreparationError)
