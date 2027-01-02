@@ -311,7 +311,7 @@ def collect(root, request, replay_sha256, originals_sha256, *, ticket=None):
     }
 
 
-def plain_text(appendix):
+def plain_text(appendix, *, legacy_comparisons=False):
     lines = [
         "Personal Full 补充证据",
         "来源和时间取自单独审核的本地材料。本附录不参与评级。",
@@ -340,7 +340,13 @@ def plain_text(appendix):
             lines.append(f"版本  {doc['version']}    取得  {doc['retrieved_at']}")
     for pair in appendix["comparisons"]:
         lines.extend(["", f"{pair['status']}  {pair['event']}  {pair['metric']}"])
-        lines.extend(f"{s['value']}  {s['url']}" for s in pair["sources"])
+        if legacy_comparisons:
+            lines.extend(f"{s['value']}  {s['url']}" for s in pair["sources"])
+            continue
+        lines.append("来源独立性  " + ("独立" if pair["independent"] else "非独立"))
+        lines.extend(
+            f"{s['value']}  {s['url']}  正文 SHA-256  {s['body_sha256']}" for s in pair["sources"]
+        )
     for rejection in appendix["rejected"]:
         lines.append(f"排除  {rejection['candidate']}  {rejection['reason']}")
     return ("\n".join(lines) + "\n").encode("utf-8")
@@ -355,10 +361,15 @@ def _pointer(appendix, raw):
     }
 
 
-def publish(folder, receipt, appendix, check_time):
+def publish(folder, receipt, appendix, check_time, *, prior=None):
     from tradingagents.terminal_contract import canonical_json_bytes
 
     rendered = plain_text(appendix)
+    if prior is not None and appendix["comparisons"]:
+        # Reproduce old bytes for verification only, including interrupted receipt updates.
+        legacy = plain_text(appendix, legacy_comparisons=True)
+        if prior.get("files") == {"appendix.txt": digest(legacy)}:
+            rendered = legacy
     raw = canonical_json_bytes({**appendix, "files": {"appendix.txt": digest(rendered)}})
     expected = {"evidence.json": raw, "appendix.txt": rendered}
     pointer = _pointer(appendix, raw)
@@ -369,7 +380,7 @@ def publish(folder, receipt, appendix, check_time):
         exists = owner.inspect(RELATIVE) is not None
         check_time()
         owner.directory("appendices")
-    if not exists:
+    if not exists and prior is None:
         # The published pilot uses a same-volume directory rename under the run's single writer.
         # Windows requires our deny-write directory handles to close before this operation.
         with TemporaryDirectory(dir=local_path(folder / "appendices")) as work:
@@ -510,7 +521,7 @@ def attach(
             # Preserve which inputs the caller selected, even when their contents fail verification.
             appendix["selected_attempt"], appendix["selected_result_sha256"] = selected.groups()
         check_time()
-        return publish(folder, receipt, appendix, check_time)
+        return publish(folder, receipt, appendix, check_time, prior=prior)
     except TimeoutError:
         return {"status": "timeout"}
     except Exception:
