@@ -1,6 +1,8 @@
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -78,6 +80,8 @@ def test_public_metadata_capture_keeps_production_counts_and_replays(tmp_path, b
     assert capture["capture_passed"] is True
     assert (tmp_path / "public-response.bin").read_bytes() == bodies[0]
     assert capture["saved_body_sha256"] == hashlib.sha256(bodies[0]).hexdigest()
+    for key, module in (("parser", diagnostic.eastmoney_news), ("adapter", diagnostic.akshare_data)):
+        assert capture["source_bindings"][key] == hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
     replay = diagnostic.replay(tmp_path, **SCOPE)
     assert replay["checks"]["replay"]["reason"] == "production_replayed"
     assert replay["acceptance_passed"] is True
@@ -139,8 +143,8 @@ def assert_replay_rejected(result, reason):
     assert result["checks"]["replay"]["reason"] == reason
     assert result["stage"] == "replay"
     assert result["request_count"] == 0
-    assert result["checks"]["parser"]["status"] == "not_started"
-    assert result["checks"]["production"]["status"] == "not_started"
+    for stage in ("network", "http", "decode", "retention", "parser", "adapter", "production"):
+        assert result["checks"][stage]["status"] == "not_started", stage
     assert "artifact_sha256" not in result
     assert result["acceptance_passed"] is False
 
@@ -158,24 +162,33 @@ def test_replay_missing_body_is_a_reported_failure(tmp_path, bounded_page):
     assert receipt.read_bytes() == original_receipt
 
 
-def test_replay_rejects_changed_retained_bytes(tmp_path, bounded_page):
+def test_replay_rejects_changed_retained_bytes(tmp_path, monkeypatch, bounded_page):
     page, bodies = bounded_page
-    captured = diagnostic.capture(tmp_path, get=page("600895"), **SCOPE)
+    dates = ("2026-10-01 12:00:00", "2026-10-10 12:00:00")
+    captured = diagnostic.capture(tmp_path, get=page("600895", dates=dates), **SCOPE)
     assert captured["capture_passed"] is True
+    assert captured["selection"]["excluded_counts"]["outside_window"] == 1
+    assert captured["selection"]["accepted_count"] == 1
     body = tmp_path / "public-response.bin"
     original = body.read_bytes()
     assert original == bodies[0]
     assert hashlib.sha256(original).hexdigest() == captured["saved_body_sha256"] == captured["response_sha256"]
     receipt = tmp_path / "capture.json"
     original_receipt = receipt.read_bytes()
-    # A same-length change leaves the JSONP and ticker valid while changing its digest.
-    assert original.count(b"Synthetic fixture.") == 1
-    changed = original.replace(b"Synthetic fixture.", b"Synthetic fixture!")
+    # Only the second row reaches the adapter frame. The body digest covers both.
+    assert original.count(b"Synthetic fixture.") == 2
+    changed = original.replace(b"Synthetic fixture.", b"Synthetic fixture!", 1)
     assert len(changed) == len(original)
     assert hashlib.sha256(changed).hexdigest() != captured["saved_body_sha256"]
     body.write_bytes(changed)
     assert_replay_rejected(diagnostic.replay(tmp_path, **SCOPE), "retained_body_digest_mismatch")
+    assert body.read_bytes() == changed
     assert receipt.read_bytes() == original_receipt
+    # The receipt's two digests still agree with each other, but the body changed.
+    replay = _rejected_cli_replay(
+        tmp_path, monkeypatch, "news-content", "retained_body_digest_mismatch", content_source_passed=True,
+    )
+    assert_replay_rejected(replay, "retained_body_digest_mismatch")
 
 
 @pytest.fixture
@@ -192,6 +205,61 @@ def verified_capture(tmp_path, bounded_page):
         assert len(bindings[key]) == 64
         assert all(char in "0123456789abcdef" for char in bindings[key])
     return receipt
+
+
+def _write_synthetic_replay_input(root, captured, body):
+    """Change only the synthetic body and its byte metadata, preserving production evidence."""
+    digest = hashlib.sha256(body).hexdigest()
+    assert digest != captured["saved_body_sha256"] == captured["response_sha256"]
+    receipt = captured | {
+        "saved_body_sha256": digest, "response_sha256": digest, "response_bytes": len(body),
+    }
+    evidence = json.dumps(receipt).encode("utf-8")
+    (root / "public-response.bin").write_bytes(body)
+    (root / "capture.json").write_bytes(evidence)
+    return evidence
+
+
+def test_replay_rejects_changed_in_window_time_with_matching_body_digests(tmp_path, verified_capture):
+    # The selected frame carries the publication time. The rendered article omits it.
+    path = tmp_path / "public-response.bin"
+    original = path.read_bytes()
+    assert original.count(b"2026-10-10 12:00:00") == 1
+    changed = original.replace(b"2026-10-10 12:00:00", b"2026-10-10 12:00:01", 1)
+    assert len(changed) == len(original)
+    evidence = _write_synthetic_replay_input(tmp_path, verified_capture, changed)
+
+    replay = diagnostic.replay(tmp_path, **SCOPE)
+    assert path.read_bytes() == changed
+    assert (tmp_path / "capture.json").read_bytes() == evidence
+    assert replay["checks"]["network"]["reason"] == "offline_fixture"
+    assert replay["request_count"] == 1
+    assert replay["response_sha256"] == hashlib.sha256(changed).hexdigest()
+    assert replay["source_capture_passed"] is True
+    for stage in ("parser", "adapter", "production"):
+        assert replay["checks"][stage]["status"] == "passed", stage
+    assert replay["selection"] == verified_capture["selection"]
+    assert replay["selection"]["accepted_count"] == 1
+    assert replay["same_artifact_sha256"] is True
+    assert replay["artifact_sha256"] == verified_capture["artifact_sha256"]
+    assert replay["same_adapter_frame_sha256"] is False
+    assert len(replay["adapter_frame_sha256"]) == len(verified_capture["adapter_frame_sha256"]) == 64
+    assert replay["adapter_frame_sha256"] != verified_capture["adapter_frame_sha256"]
+    assert replay["stage"] == "replay"
+    assert replay["checks"]["replay"]["status"] == "failed"
+    assert replay["checks"]["replay"]["reason"] == "adapter_frame_sha256_mismatch"
+    assert replay["acceptance_passed"] is False
+
+
+def test_replay_rejects_oversized_body_before_recomputation(tmp_path, verified_capture):
+    path = tmp_path / "public-response.bin"
+    # Valid JSONP with trailing whitespace. Matching byte metadata isolates the replay read limit.
+    oversized = path.read_bytes().ljust(diagnostic.LIMIT + 1, b" ")
+    evidence = _write_synthetic_replay_input(tmp_path, verified_capture, oversized)
+
+    assert_replay_rejected(diagnostic.replay(tmp_path, **SCOPE), "replay_input_error")
+    assert path.read_bytes() == oversized
+    assert (tmp_path / "capture.json").read_bytes() == evidence
 
 
 @pytest.mark.parametrize("field", [
@@ -246,11 +314,13 @@ def test_replay_requires_successful_source_evidence(tmp_path, verified_capture, 
 def assert_retention_rejected(root, result, reason, marker):
     assert result["request_count"] == 1
     assert result["stage"] == "retention"
+    assert result["checks"]["decode"]["status"] == "passed"
+    assert result["checks"]["retention"]["status"] == "failed"
     assert result["checks"]["retention"]["reason"] == reason
     assert result["checks"]["parser"]["status"] == "not_started"
     assert result["checks"]["production"]["reason"] == "artifact_unavailable"
     assert not result.get("artifact_sha256")
-    assert result["body_saved"] is result["capture_passed"] is False
+    assert result["body_saved"] is result["projection_saved"] is result["capture_passed"] is False
     assert not (root / "public-response.bin").exists()
     assert not (root / "public-projection.txt").exists()
     assert marker not in (root / "capture.json").read_text(encoding="utf-8")
@@ -260,9 +330,15 @@ def assert_retention_rejected(root, result, reason, marker):
     (lambda v: v.update(hits="SYNTHETIC-SECRET"), "invalid_public_metadata"),
     (lambda v: v.update(success=False), "unsuccessful_envelope"),
     (lambda v: v["result"].update(private_token="SYNTHETIC-SECRET"), "unknown_result_fields"),
+    (lambda v: v["result"].update(opaque_future_data={"password": "SYNTHETIC-SECRET"}), "unknown_result_fields"),
     (lambda v: v["result"]["cmsArticleWebOld"][0].update(token="SYNTHETIC-SECRET"), "unknown_or_missing_article_fields"),
     (lambda v: v["result"]["cmsArticleWebOld"][0].pop("title"), "unknown_or_missing_article_fields"),
     (lambda v: v["result"]["cmsArticleWebOld"][0].update(content={"secret": "SYNTHETIC-SECRET"}), "non_string_article_field"),
+    (lambda v: v["result"]["cmsArticleWebOld"][0].update(content=None), "non_string_article_field"),
+    (lambda v: v["result"]["cmsArticleWebOld"][0].update(image=["SYNTHETIC-SECRET"]), "non_string_article_field"),
+    (lambda v: v["result"]["cmsArticleWebOld"][0].update(url=None), "unknown_or_missing_article_fields"),
+    (lambda v: v["result"]["cmsArticleWebOld"][0].update(url={"Authorization": "SYNTHETIC-SECRET"}),
+     "unknown_or_missing_article_fields"),
     (lambda v: v["result"]["cmsArticleWebOld"][0].update(content="api_key=SYNTHETIC-SECRET"), "sensitive_article_text"),
     (lambda v: v["result"].update(cmsArticleWebOld={}), "articles_not_list"),
     (lambda v: v.update(result=[]), "invalid_envelope"),
@@ -271,6 +347,44 @@ def test_unrecognized_or_sensitive_response_is_never_saved(tmp_path, bounded_pag
     page, _ = bounded_page
     result = diagnostic.capture(tmp_path, get=page("600895", mutate=mutate), **SCOPE)
     assert_retention_rejected(tmp_path, result, reason, "SYNTHETIC-SECRET")
+
+
+@pytest.mark.parametrize("name,value", [
+    ("url", "https://synthetic.invalid/?token=SYNTHETIC-SECRET"),
+    ("关键词", {"secret": "SYNTHETIC-SECRET"}),
+    ("opaque", "SYNTHETIC-SECRET"),
+    ("-", "SYNTHETIC-SECRET"),
+    ("新闻标题", "SYNTHETIC-SECRET"),
+    ("新闻内容", "SYNTHETIC-SECRET"),
+    ("发布时间", "SYNTHETIC-SECRET"),
+    ("文章来源", "SYNTHETIC-SECRET"),
+    ("新闻链接", "SYNTHETIC-SECRET"),
+])
+def test_extra_article_column_alone_prevents_retention(tmp_path, bounded_page, name, value):
+    page, _ = bounded_page
+
+    def add_column(payload):
+        # No second unknown column or envelope field can mask the one under test.
+        payload["result"]["cmsArticleWebOld"][0][name] = value
+
+    result = diagnostic.capture(tmp_path, get=page("600895", mutate=add_column), **SCOPE)
+    assert_retention_rejected(tmp_path, result, "unknown_or_missing_article_fields", "SYNTHETIC-SECRET")
+
+
+@pytest.mark.parametrize("field", ["date", "mediaName", "code", "title", "content", "image"])
+def test_sensitive_article_fields_block_retention_before_selection(tmp_path, bounded_page, field):
+    page, _ = bounded_page
+    dates = ("2026-10-01 12:00:00", "2026-10-10 12:00:00")
+
+    def mark_article(payload):
+        # Mark only the older row. A marked date itself becomes invalid before selection.
+        first = payload["result"]["cmsArticleWebOld"][0]
+        first[field] = f"{first.get(field, '')} Authorization: Basic SYNTHETIC-SECRET"
+
+    result = diagnostic.capture(tmp_path, get=page("600895", dates=dates, mutate=mark_article), **SCOPE)
+    assert result["raw_count"] == 2
+    assert result["selection"]["status"] == "not_observed"
+    assert_retention_rejected(tmp_path, result, "sensitive_article_text", "SYNTHETIC-SECRET")
 
 
 @pytest.mark.parametrize("extra", [None, {"message": "unknown envelope"}], ids=["exact", "unknown-envelope"])
@@ -302,6 +416,7 @@ def test_persistence_failure_does_not_overwrite_existing_evidence(tmp_path, boun
     result = diagnostic.capture(tmp_path, get=page("600895"), **SCOPE)
     assert path.read_bytes() == previous
     assert result["request_count"] == 1
+    assert result["stage"] == check
     assert result["checks"][check]["reason"] == reason
     assert result["checks"][check]["exception_type"] == "FileExistsError"
     assert result["capture_passed"] is False
@@ -417,17 +532,128 @@ def test_cli_news_content_accepts_current_capture_and_exact_replay(tmp_path, ver
     assert receipt["selection"]["coverage"] == "unknown"
 
 
+def _rejected_cli_replay(tmp_path, monkeypatch, mode, reason, *, content_source_passed):
+    from curl_cffi import requests as curl_requests
+
+    from tests.test_news_diagnostic import _news_cli
+
+    path = tmp_path / "capture.json"
+    evidence = path.read_bytes()
+    body = (tmp_path / "public-response.bin").read_bytes()
+    transport = Mock(side_effect=pytest.fail.Exception("unexpected replay transport"))
+    monkeypatch.setattr(curl_requests, "get", transport)
+    output = tmp_path / "replay"
+    code, replay = _news_cli(monkeypatch, output, replay=tmp_path, mode=mode)
+    transport.assert_not_called()
+    reservation = json.loads((output / "reservation.json").read_bytes())
+    assert reservation["live"] is False
+    assert reservation["physical_request_limit"] == 0
+    assert reservation["acceptance_mode"] == mode
+    assert reservation["ticker"] == SCOPE["ticker"]
+    assert reservation["transport"] == SCOPE["transport"]
+    assert reservation["window"] == {"start": SCOPE["start"], "end": SCOPE["end"]}
+    assert replay["contract"] == "news-production-diagnostic-v4"
+    assert replay["replay_kind"] == "exact_bytes"
+    assert replay["qualification_authority"] is False
+    assert replay["checks"]["replay"]["status"] == "failed"
+    assert replay["checks"]["replay"]["reason"] == reason
+    assert replay["acceptance_passed"] is False
+    assert code == 1
+    assert replay["acceptance"] == {
+        "mode": mode, "passed": False,
+        "goals": {"original-text": False, "news-content": False},
+        "content_source_passed": content_source_passed,
+    }
+    assert path.read_bytes() == evidence
+    assert (tmp_path / "public-response.bin").read_bytes() == body
+    assert not (output / "capture.json").exists()
+    assert not (output / "public-response.bin").exists()
+    assert not (output / "public-projection.txt").exists()
+    return replay
+
+
+def test_cli_window_mismatch_stops_before_replay(tmp_path, monkeypatch, verified_capture, capsys):
+    from curl_cffi import requests as curl_requests
+
+    from tests.test_news_diagnostic import _news_cli
+
+    verified_capture["window"]["start"] = "2026-10-06"
+    evidence = json.dumps(verified_capture).encode()
+    (tmp_path / "capture.json").write_bytes(evidence)
+    body = (tmp_path / "public-response.bin").read_bytes()
+    forbidden = Mock(side_effect=pytest.fail.Exception("unexpected replay or transport"))
+    monkeypatch.setattr(diagnostic, "_replay", forbidden)
+    monkeypatch.setattr(curl_requests, "get", forbidden)
+    output = tmp_path / "replay"
+    with pytest.raises(SystemExit) as exc:
+        _news_cli(monkeypatch, output, replay=tmp_path, mode="news-content")
+    assert exc.value.code == 2
+    assert "capture window does not match replay" in capsys.readouterr().err
+    forbidden.assert_not_called()
+    assert not output.exists() or not any(output.iterdir())
+    assert (tmp_path / "capture.json").read_bytes() == evidence
+    assert (tmp_path / "public-response.bin").read_bytes() == body
+
+
+@pytest.mark.parametrize("field", ["saved_body_sha256", "response_sha256"])
+def test_cli_rejects_inconsistent_body_digests_before_parsing(tmp_path, monkeypatch, verified_capture, field):
+    receipt = verified_capture | {field: "0" * 64}
+    (tmp_path / "capture.json").write_bytes(json.dumps(receipt).encode())
+    replay = _rejected_cli_replay(
+        tmp_path, monkeypatch, "news-content", "retained_body_digest_mismatch", content_source_passed=False,
+    )
+    assert_replay_rejected(replay, "retained_body_digest_mismatch")
+
+
+def _assert_offline_recomputation(replay, original, body, *, changed=None):
+    assert replay["checks"]["network"]["reason"] == "offline_fixture"
+    assert replay["request_count"] == 1  # One fixture read, no physical requests.
+    for name in ("network", "http", "decode", "retention", "parser", "adapter", "production"):
+        assert replay["checks"][name]["status"] == "passed", name
+    for field in (
+        "ticker", "transport", "source_bindings", "request_fingerprint", "window",
+        "artifact_sha256", "adapter_frame_sha256",
+    ):
+        assert replay[f"same_{field}"] is (field != changed), field
+        assert replay[field] == original[field], field
+    assert replay["response_sha256"] == original["saved_body_sha256"] == hashlib.sha256(body).hexdigest()
+
+
+@pytest.mark.parametrize("mode", ["original-text", "news-content"])
+@pytest.mark.parametrize("field", ["adapter_frame_sha256", "artifact_sha256"])
+def test_cli_rejects_changed_replay_evidence(tmp_path, monkeypatch, verified_capture, mode, field):
+    # A well-formed digest passes the source check. Only recomputation exposes the change.
+    receipt = verified_capture | {field: "0" * 64}
+    assert receipt[field] != verified_capture[field]
+    (tmp_path / "capture.json").write_bytes(json.dumps(receipt).encode())
+    body = (tmp_path / "public-response.bin").read_bytes()
+    replay = _rejected_cli_replay(tmp_path, monkeypatch, mode, f"{field}_mismatch", content_source_passed=True)
+    _assert_offline_recomputation(replay, verified_capture, body, changed=field)
+    assert replay["source_capture_passed"] is True
+
+
+@pytest.mark.parametrize("change", ["missing", "failed"])
 @pytest.mark.parametrize("stage", [
     "network", "http", "decode", "retention", "parser", "adapter", "production", "receipt",
 ])
-def test_cli_content_requires_every_capture_stage(verified_capture, stage):
+def test_cli_content_requires_every_capture_stage(tmp_path, monkeypatch, verified_capture, stage, change):
     from scripts.diagnose_public_news import _acceptance
 
     receipt = verified_capture
-    del receipt["checks"][stage]
-    assert not _acceptance(receipt, "news-content")["passed"]
-    receipt["checks"][stage] = {"status": "failed"}
-    assert not _acceptance(receipt, "news-content")["passed"]
+    assert _acceptance(receipt, "news-content")["passed"] is True
+    # Keep the positive capture flag and all digests intact. Only the source stage changes.
+    if change == "missing":
+        del receipt["checks"][stage]
+    else:
+        receipt["checks"][stage] = {"status": "failed"}
+    assert _acceptance(receipt, "news-content")["passed"] is False
+    (tmp_path / "capture.json").write_bytes(json.dumps(receipt).encode())
+    body = (tmp_path / "public-response.bin").read_bytes()
+    replay = _rejected_cli_replay(
+        tmp_path, monkeypatch, "news-content", "source_capture_failed", content_source_passed=False,
+    )
+    _assert_offline_recomputation(replay, receipt, body)
+    assert replay["source_capture_passed"] is False
 
 
 @pytest.mark.parametrize("change", [
@@ -451,6 +677,76 @@ def test_cli_missing_adapter_digest_preserves_only_original_goal(verified_captur
     del verified_capture["adapter_frame_sha256"]
     assert _acceptance(verified_capture, "original-text")["passed"]
     assert not _acceptance(verified_capture, "news-content")["passed"]
+
+
+@pytest.mark.parametrize("mode", [None, "original-text", "news-content"])
+def test_cli_adapter_digest_failure_keeps_original_capture_but_blocks_replay(
+    tmp_path, monkeypatch, bounded_page, mode,
+):
+    from curl_cffi import requests as curl_requests
+
+    from tests.test_news_diagnostic import _news_cli
+
+    page, bodies = bounded_page
+    synthetic = page("600895", dates=("2026-10-01 12:00:00", "2026-10-10 12:00:00", "invalid-date"))
+    close = Mock()
+
+    def get(*args, **kwargs):
+        response = synthetic(*args, **kwargs)
+        response.close = close
+        return response
+
+    transport = Mock(side_effect=get)
+    monkeypatch.setattr(curl_requests, "get", transport)
+    source = tmp_path / "source"
+    digest = Mock(side_effect=ValueError("synthetic missing frame evidence"))
+    with monkeypatch.context() as patch:
+        patch.setattr(diagnostic, "_frame_digest", digest)
+        code, capture = _news_cli(monkeypatch, source, mode=mode)
+
+    digest.assert_called_once()
+    assert digest.call_args.args[0]["发布时间"].tolist() == ["2026-10-10 12:00:00"]
+    assert json.loads((source / "reservation.json").read_bytes())["physical_request_limit"] == 1
+    assert capture["checks"]["parser"]["status"] == capture["checks"]["adapter"]["status"] == "passed"
+    assert capture["request_count"] == capture["selection"]["accepted_count"] == 1
+    assert capture["selection"]["coverage"] == "unknown"
+    assert capture["qualification_authority"] is False
+    assert capture["capture_passed"] is capture["body_saved"] is True
+    assert capture["projection_saved"] is False
+    assert not (source / "public-projection.txt").exists()
+    assert capture["adapter_frame_sha256"] is None
+    assert code == (1 if mode == "news-content" else 0)
+    assert capture["acceptance"]["mode"] == (mode or "original-text")
+    assert capture["acceptance"]["goals"] == {"original-text": True, "news-content": False}
+    assert capture["acceptance"]["content_source_passed"] is False
+    receipt = (source / "capture.json").read_bytes()
+    assert json.loads(receipt)["adapter_frame_sha256"] is None
+    assert (source / "public-response.bin").read_bytes() == bodies[0]
+    assert capture["saved_body_sha256"] == capture["response_sha256"] == hashlib.sha256(bodies[0]).hexdigest()
+
+    # Recomputing a digest cannot supply the missing evidence from capture.
+    output = tmp_path / "replay"
+    code, replay = _news_cli(monkeypatch, output, replay=source, mode=mode)
+    transport.assert_called_once()
+    close.assert_called_once_with()
+    assert code == 1
+    assert json.loads((output / "reservation.json").read_bytes())["physical_request_limit"] == 0
+    assert replay["checks"]["network"]["reason"] == "offline_fixture"
+    assert replay["checks"]["production"]["status"] == "passed"
+    assert replay["same_source_bindings"] and replay["same_artifact_sha256"]
+    assert replay["adapter_frame_sha256"] and not replay["same_adapter_frame_sha256"]
+    assert replay["qualification_authority"] is False
+    assert replay["source_capture_passed"] is True
+    assert replay["checks"]["replay"]["status"] == "failed"
+    assert replay["checks"]["replay"]["reason"] == "adapter_frame_sha256_mismatch"
+    assert replay["acceptance_passed"] is False
+    assert replay["acceptance"]["mode"] == (mode or "original-text")
+    assert replay["acceptance"]["goals"] == {"original-text": False, "news-content": False}
+    assert replay["acceptance"]["content_source_passed"] is False
+    assert (source / "capture.json").read_bytes() == receipt
+    assert (source / "public-response.bin").read_bytes() == bodies[0]
+    assert not (output / "public-response.bin").exists()
+    assert not (output / "public-projection.txt").exists()
 
 
 def test_cli_metadata_only_cannot_supply_news_content(tmp_path, bounded_page):
