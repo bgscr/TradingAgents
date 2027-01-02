@@ -403,6 +403,8 @@ def main(argv=None):
                     "rating_status": "unavailable",
                     **personal_graph.data_scope(config),
                 }
+                if isinstance(exc, bootstrap.EmptyMarketResponse):
+                    receipt["market_empty"] = exc.detail
                 if args.run:
                     record_stop(receipt)
                 print(json.dumps(receipt))
