@@ -15,10 +15,12 @@ from tradingagents.agents.utils.news_data_tools import get_news
 from tradingagents.analysis_budget import analysis_budget_scope
 from tradingagents.dataflows import akshare_data, config as runtime
 from tradingagents.evidence import (
+    EvidenceSource,
     EvidenceState,
     SourceAcquisitionUnavailable,
     ToolExecutionEvidenceEnvelope,
     build_tool_evidence_state,
+    stable_acquisition_source_ref,
 )
 from tradingagents.report_presentation import evidence_diagnostic_markdown
 from tradingagents.terminal_contract import apply_terminal_contract
@@ -149,18 +151,23 @@ def test_news_outcomes_reach_tool_and_complete_report(
     ('akshare', 'get_news', 'no_data', 'private_unknown_code', 'news_unavailable'),
     ('yfinance', 'get_news', 'no_data', 'news_no_usable_articles', None),
     ('akshare', 'get_global_news', 'no_data', 'news_no_usable_articles', None),
+    ('yfinance', 'sentiment_news', 'no_data', 'personal_news_index_only', None),
+    ('akshare', 'get_global_news', 'no_data', 'personal_news_index_only', None),
+    ('akshare', 'get_news', 'provider_error', 'personal_news_index_only', 'news_unavailable'),
+    ('akshare', 'sentiment_news', 'no_data', 'personal_news_index_only_extra', None),
 ])
 def test_presentation_requires_exact_typed_reason_not_arbitrary_error_text(
     provider, capability, reason, error_code, expected,
 ):
     outcome = SourceAcquisitionUnavailable(
-        provider=provider, capability=capability, source_ref='private_source_ref', attempt=1,
+        provider=provider, capability=capability, source_ref='private_personal_news_index_only', attempt=1,
         retrieved_at='2026-11-14T00:00:00Z', retryable=False, reason=reason, error_code=error_code,
     )
     evidence = EvidenceState(acquisition_outcomes=(outcome,))
     for language in ['English', 'Chinese']:
         text = evidence_diagnostic_markdown(evidence, language)
         assert 'private_' not in text
+        assert 'news_index_only' not in text
         if expected:
             assert expected in text
             if expected == 'news_unavailable':
@@ -169,18 +176,85 @@ def test_presentation_requires_exact_typed_reason_not_arbitrary_error_text(
             assert text == ''
 
 
-def test_old_evidence_without_acquisition_metadata_does_not_invent_coverage():
-    assert evidence_diagnostic_markdown(EvidenceState(), 'Chinese') == ''
+@pytest.mark.parametrize('language', ['English', 'Chinese'])
+def test_old_evidence_without_acquisition_metadata_does_not_invent_coverage(language):
+    assert evidence_diagnostic_markdown(EvidenceState(), language) == ''
 
 
 @pytest.mark.parametrize('language', ['English', 'Chinese'])
-def test_failed_attempt_does_not_hide_later_success_or_change_availability(monkeypatch, language):
+@pytest.mark.parametrize('capability', ['sentiment_news', 'get_news'])
+def test_news_index_only_is_an_attempt_diagnostic(language, capability):
+    ref = stable_acquisition_source_ref(capability, 'synthetic', 'start', 'end')
+    attempt = SourceAcquisitionUnavailable(
+        provider='akshare', capability=capability, source_ref=ref, attempt=1,
+        retrieved_at='2026-11-14T00:00:00Z', retryable=False,
+        reason='no_data', error_code='personal_news_index_only',
+    )
+    evidence = EvidenceState(acquisition_outcomes=(attempt,))
+    before = evidence.model_dump(mode='json')
+    text = evidence_diagnostic_markdown(evidence, language)
+    assert text.count('`news_index_only`') == 1
+    phrases = (
+        ('索引链接和标注时间', '未取得正文', '据此无法确认事件、判断情绪或证明历史覆盖完整',
+         '不参与投资评分', '不计入证据覆盖率')
+        if language == 'Chinese' else
+        ('index links and listed timestamps', 'no article text',
+         'cannot establish events, sentiment or complete historical coverage',
+         'do not affect investment scoring', 'does not count toward evidence coverage')
+    )
+    assert all(phrase in text for phrase in phrases)
+    assert ('news_unavailable' in text) == (capability == 'get_news')
+    assert ref not in text and 'status.json' not in text
+    assert evidence.model_dump(mode='json') == before
+
+
+@pytest.mark.parametrize('language', ['English', 'Chinese'])
+def test_sentiment_index_survives_news_circuit_without_relabeling_unknown_source(
+    monkeypatch, tmp_path, language,
+):
+    ref = stable_acquisition_source_ref('sentiment.news', 'synthetic', 'start', 'end')
+    sources = (
+        EvidenceSource(source_id='sentiment.news', status='unavailable', required=False, detail='acquired_news'),
+        EvidenceSource(source_id='private_ref', status='unavailable', required=False),
+    )
+    common = {'provider': 'akshare', 'attempt': 1, 'retrieved_at': '2026-11-14T00:00:00Z', 'retryable': False}
+    index = SourceAcquisitionUnavailable(
+        **common, capability='sentiment_news', source_ref=ref,
+        reason='no_data', error_code='personal_news_index_only',
+    )
+    circuit = SourceAcquisitionUnavailable(
+        **common, capability='get_news', source_ref='private_ref', reason='circuit_open',
+    )
+    prior = EvidenceState(sources=sources, acquisition_outcomes=(circuit,))
+    combined = EvidenceState(sources=sources, acquisition_outcomes=(index, circuit))
+    before = combined.model_dump(mode='json')
+    original = evidence_diagnostic_markdown(prior, language)
+    assert 'Unidentified source' in original and '`unknown`' in original
+    assert '`circuit_open`' in original and '`news_unavailable`' in original
+    text = evidence_diagnostic_markdown(combined, language)
+    assert text.startswith(original + '- `news_index_only`')
+    assert ref not in text and 'private_ref' not in text
+    documents = compose_report(monkeypatch, combined, None, language, tmp_path)
+    for name in ('complete_report.md', '5_portfolio/analysis_outcome.md'):
+        assert '`news_index_only`' in documents[name]
+        assert '`circuit_open`' in documents[name]
+    assert combined.model_dump(mode='json') == before
+
+
+@pytest.mark.parametrize('language', ['English', 'Chinese'])
+@pytest.mark.parametrize('error_code,expected', [
+    ('news_no_usable_articles', 'news_page_no_eligible_articles'),
+    ('personal_news_index_only', 'news_index_only'),
+])
+def test_failed_attempt_does_not_hide_later_success_or_change_availability(
+    monkeypatch, language, error_code, expected,
+):
     _, bound, evidence, _ = acquire(monkeypatch, 'success', False)
     failed = SourceAcquisitionUnavailable(
         provider='akshare', capability='get_news', source_ref=bound.source_ref,
         acquisition_id='earlier-synthetic-call', attempt=1,
         retrieved_at='2026-11-14T00:00:00Z', retryable=False,
-        reason='no_data', error_code='news_no_usable_articles',
+        reason='no_data', error_code=error_code,
     )
     # This is retained synthetic history, not another acquisition/retry.
     combined = EvidenceState.model_validate({
@@ -189,9 +263,12 @@ def test_failed_attempt_does_not_hide_later_success_or_change_availability(monke
     })
     before = combined.model_dump(mode='json')
     text = evidence_diagnostic_markdown(combined, language)
-    assert text.count('news_page_no_eligible_articles') == 1
+    assert text.count(f'`{expected}`') == 1
     assert text.count('news_window_coverage_unknown') == 1
-    assert ('this response page' if language == 'English' else '本响应页') in text
+    if error_code == 'news_no_usable_articles':
+        assert ('this response page' if language == 'English' else '本响应页') in text
+    else:
+        assert 'news_unavailable' in text
     assert 'DATA_UNAVAILABLE' not in text
     assert combined.sources[0].status.value == 'available'
     assert combined.model_dump(mode='json') == before
