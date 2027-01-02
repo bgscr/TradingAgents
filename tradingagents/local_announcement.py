@@ -11,12 +11,14 @@ import html
 import io
 import json
 import re
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timezone
 from urllib.parse import urlsplit
 
 MAX_BYTES = 5 * 1024**2
 MAX_PAGES = 10
+MAX_DECODE_BYTES = 8 * 1024**2
+MAX_XFORMS = 100
 MAX_TEXT = 50_000
 MAX_PAGE_TEXT = 10_000
 CONTRACT = "local-company-announcement-v1"
@@ -111,36 +113,77 @@ def _check_stream(stream):
             require(isinstance(item, NameObject) and item in FILTERS, "pdf_filter")
 
 
-@contextmanager
-def _bounded_decoder():
-    """Constrain decoding even during PdfReader's XRef/object-stream bootstrap."""
-    from pypdf import _page as page_module, filters
+def _bounded_limit(value, ceiling, *, zero_unlimited=False):
+    require(type(value) is int and value >= 0, "pdf_dependency_contract")
+    if value == 0:
+        require(zero_unlimited, "pdf_dependency_contract")
+        return ceiling
+    return min(value, ceiling)
+
+
+def _configure_limits(stack, filters):
+    from pypdf import _page as page_module
 
     names = (
         "MAX_DECLARED_STREAM_LENGTH", "MAX_ARRAY_BASED_STREAM_OUTPUT_LENGTH",
         "LZW_MAX_OUTPUT_LENGTH", "RUN_LENGTH_MAX_OUTPUT_LENGTH", "ZLIB_MAX_OUTPUT_LENGTH",
         "ZLIB_MAX_RECOVERY_INPUT_LENGTH", "FLATE_MAX_BUFFER_SIZE", "FLATE_MAX_ROW_LENGTH",
     )
-    require(all(hasattr(filters, name) for name in names), "pdf_dependency_contract")
-    previous = {name: getattr(filters, name) for name in names}
-    decoder = filters.decode_stream_data
+    for name in names:
+        previous = getattr(filters, name)
+        limit = _bounded_limit(
+            previous, MAX_DECODE_BYTES, zero_unlimited=name == "ZLIB_MAX_OUTPUT_LENGTH"
+        )
+        stack.callback(setattr, filters, name, previous)
+        setattr(filters, name, limit)
     invocations = page_module.MAX_XFORM_INVOCATIONS_PER_EXTRACTION
+    limit = _bounded_limit(invocations, MAX_XFORMS)
+    stack.callback(setattr, page_module, "MAX_XFORM_INVOCATIONS_PER_EXTRACTION", invocations)
+    page_module.MAX_XFORM_INVOCATIONS_PER_EXTRACTION = limit
+
+
+@contextmanager
+def _bounded_decoder():
+    """Keep the first rejection even if pypdf recovers from a broken XRef or form."""
+    rejection = None
+
+    def check():
+        if rejection is not None:
+            raise AnnouncementError(rejection) from None
 
     def decode(stream):
-        _check_stream(stream)
-        return decoder(stream)
+        nonlocal rejection
+        check()
+        try:
+            _check_stream(stream)
+            check()
+            return decoder(stream)
+        except AnnouncementError as error:
+            rejection = rejection or str(error)
+            raise
+        except Exception:
+            rejection = rejection or "pdf_parse_rejected"
+            raise
 
-    try:
-        for name in names:
-            setattr(filters, name, 8 * 1024**2)
-        filters.decode_stream_data = decode
-        page_module.MAX_XFORM_INVOCATIONS_PER_EXTRACTION = 100
-        yield
-    finally:
-        filters.decode_stream_data = decoder
-        page_module.MAX_XFORM_INVOCATIONS_PER_EXTRACTION = invocations
-        for name, value in previous.items():
-            setattr(filters, name, value)
+    with ExitStack() as stack:
+        try:
+            from pypdf import PdfReader, filters
+
+            decoder = filters.decode_stream_data
+            require(callable(PdfReader) and callable(decoder), "pdf_dependency_contract")
+            _configure_limits(stack, filters)
+            stack.callback(setattr, filters, "decode_stream_data", decoder)
+            filters.decode_stream_data = decode
+        except Exception:
+            raise AnnouncementError("pdf_dependency_contract") from None
+
+        try:
+            yield PdfReader, check
+        except Exception:
+            check()
+            raise
+        else:
+            check()
 
 
 def _inspect_objects(reader):
@@ -186,18 +229,21 @@ def extract_pdf(raw):
     """Return every text page or reject; caller must enforce the process budget."""
     require(type(raw) is bytes and 0 < len(raw) <= MAX_BYTES, "pdf_size")
     require(raw.startswith(b"%PDF-") and raw.rstrip().endswith(b"%%EOF"), "pdf_type")
-    from pypdf import PdfReader
 
     try:
-        with _bounded_decoder():
-            reader = PdfReader(io.BytesIO(raw), strict=True, root_object_recovery_limit=0)
+        with _bounded_decoder() as (reader_class, check):
+            reader = reader_class(io.BytesIO(raw), strict=True, root_object_recovery_limit=0)
+            check()
             require(not reader.is_encrypted, "pdf_encrypted")
             _inspect_objects(reader)
+            check()
             require(0 < len(reader.pages) <= MAX_PAGES, "pdf_pages")
+            check()
             result = []
             total = 0
             for page in reader.pages:
                 text = page.extract_text(extraction_mode="plain")
+                check()
                 require(type(text) is str and bool(text.strip()), "pdf_text_unavailable")
                 require(len(text) <= MAX_PAGE_TEXT, "pdf_text_limit")
                 total += len(text)

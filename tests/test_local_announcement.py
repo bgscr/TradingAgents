@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 import zlib
 from pathlib import Path
 
@@ -18,7 +19,7 @@ cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
 
 
-def synthetic_pdf(text=None, pages=1, extra="", stream_extra="", extra_objects=(), stream_bytes=None):
+def synthetic_pdf(text=None, pages=1, extra="", stream_extra="", extra_objects=(), stream_bytes=None, resources=b""):
     """Independent, minimal ASCII PDF with invented text, no external generator."""
     if text is None:
         text = "SYNTHETIC TEST DOCUMENT - NOT AN ISSUER ANNOUNCEMENT\nSecurity code: 600919.SH\nAnnouncement date: 2026-11-13\nInvented example only."
@@ -30,7 +31,10 @@ def synthetic_pdf(text=None, pages=1, extra="", stream_extra="", extra_objects=(
                f"<< /Type /Pages /Kids [{' '.join(f'{5+i} 0 R' for i in range(pages))}] /Count {pages} >>".encode(),
                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
                f"<< /Length {len(stream)} {stream_extra} >>\nstream\n".encode() + stream + b"\nendstream"]
-    objects += [b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>"] * pages
+    objects += [
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << "
+        + resources + b"/Font << /F1 3 0 R >> >> /Contents 4 0 R >>"
+    ] * pages
     objects += list(extra_objects)
     raw, offsets = b"%PDF-1.4\n", [0]
     for i, obj in enumerate(objects, 1):
@@ -47,6 +51,92 @@ def claims(**changes):
               "source_url": "https://www.sse.com.cn/synthetic-not-a-real-announcement.pdf"}
     values.update(changes)
     return doc.declaration(**values)
+
+
+def test_missing_pdf_dependency_is_local_to_extraction(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    declared = claims()
+    with pytest.raises(doc.AnnouncementError, match="^pdf_dependency_contract$"):
+        doc.prepare(synthetic_pdf(), declared)
+
+
+@pytest.mark.parametrize("link", ["XRefStm", "Prev"])
+def test_recovered_xref_does_not_erase_filter_rejection(link):
+    # The primary table and its Root are usable without the extra stream.
+    extra = b"<< /Type /XRef /Size 7 /W [1 4 2] /Length 1 /Filter /DCTDecode >>\nstream\nx\nendstream"
+    raw = synthetic_pdf(extra_objects=[extra]).replace(b"%PDF-1.4", b"%PDF-1.7", 1)
+    offset = raw.index(b"6 0 obj\n")
+    raw = raw.replace(b"/Root 1 0 R >>", f"/Root 1 0 R /{link} {offset} >>".encode(), 1)
+    with pytest.raises(doc.AnnouncementError, match="^pdf_filter$"):
+        doc.prepare(raw, claims())
+
+
+@pytest.mark.parametrize("previous", [0, 32])
+def test_zlib_limit_is_finite_and_restored(monkeypatch, previous):
+    from pypdf import filters
+
+    monkeypatch.setattr(filters, "ZLIB_MAX_OUTPUT_LENGTH", previous)
+    decoder = filters.decode_stream_data
+    doc.prepare(synthetic_pdf(), claims())
+    assert previous == filters.ZLIB_MAX_OUTPUT_LENGTH
+    size = 9 * 1024**2 if previous == 0 else 256
+    raw = synthetic_pdf(
+        stream_bytes=zlib.compress(b" " * size + b"BT /F1 10 Tf (example) Tj ET"),
+        stream_extra="/Filter /FlateDecode",
+    )
+    with pytest.raises(doc.AnnouncementError, match="^pdf_parse_rejected$"):
+        doc.extract_pdf(raw)
+    assert previous == filters.ZLIB_MAX_OUTPUT_LENGTH
+    assert filters.decode_stream_data is decoder
+
+
+@pytest.mark.parametrize("field", ["decode_stream_data", "FLATE_MAX_ROW_LENGTH"])
+def test_incomplete_decoder_contract_restores_limits(monkeypatch, field):
+    from pypdf import filters
+
+    previous = filters.MAX_DECLARED_STREAM_LENGTH
+    monkeypatch.delattr(filters, field)
+    with pytest.raises(doc.AnnouncementError, match="^pdf_dependency_contract$"):
+        doc.extract_pdf(synthetic_pdf())
+    assert previous == filters.MAX_DECLARED_STREAM_LENGTH
+
+
+def _pdf_with_nested_form(padding):
+    outer = synthetic_pdf().split(b"stream\n", 1)[1].split(b"\nendstream", 1)[0]
+    packed = zlib.compress(b" " * padding + b"BT /F1 10 Tf 10 20 Td (FORM-REVIEW-ONLY) Tj ET")
+    form = (
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+        b"/Resources << /Font << /F1 3 0 R >> >> "
+        + f"/Length {len(packed)} /Filter /FlateDecode >>\nstream\n".encode()
+        + packed + b"\nendstream"
+    )
+    return synthetic_pdf(
+        stream_bytes=outer + b" /X Do", extra_objects=[form], resources=b"/XObject << /X 6 0 R >> "
+    )
+
+
+def test_oversized_form_rejected_despite_valid_outer_labels():
+    report = doc.prepare(_pdf_with_nested_form(0), claims())
+    assert "FORM-REVIEW-ONLY" in report["observed"]["pages"][0]["extracted_text"]
+    with pytest.raises(doc.AnnouncementError, match="^pdf_parse_rejected$"):
+        doc.prepare(_pdf_with_nested_form(9 * 1024**2), claims())
+
+
+def test_missing_xform_limit_restores_decoder_and_all_stream_limits(monkeypatch):
+    from pypdf import _page, filters
+
+    names = (
+        "MAX_DECLARED_STREAM_LENGTH", "MAX_ARRAY_BASED_STREAM_OUTPUT_LENGTH",
+        "LZW_MAX_OUTPUT_LENGTH", "RUN_LENGTH_MAX_OUTPUT_LENGTH", "ZLIB_MAX_OUTPUT_LENGTH",
+        "ZLIB_MAX_RECOVERY_INPUT_LENGTH", "FLATE_MAX_BUFFER_SIZE", "FLATE_MAX_ROW_LENGTH",
+    )
+    previous = {name: getattr(filters, name) for name in names}
+    decoder = filters.decode_stream_data
+    monkeypatch.delattr(_page, "MAX_XFORM_INVOCATIONS_PER_EXTRACTION")
+    with pytest.raises(doc.AnnouncementError, match="^pdf_dependency_contract$"):
+        doc.extract_pdf(synthetic_pdf())
+    assert {name: getattr(filters, name) for name in names} == previous
+    assert filters.decode_stream_data is decoder
 
 
 def test_actual_parser_and_plain_text_report():
@@ -93,7 +183,7 @@ def test_chinese_labels_and_exchange_remains_declared():
     {"announcement_date": "2099-01-01", "as_of": "2099-01-01"},
     {"ticker": "600919"}, {"source_url": "http://www.sse.com.cn/a.pdf"},
     {"source_url": "https://www.sse.com.cn.evil.invalid/a.pdf"},
-    {"source_url": (('https://' + 'fixture-user' + ':' + 'fixture-pass' + '@www.sse.com.cn/a.pdf'))},
+    {"source_url": 'https://' + 'fixture-user' + ':' + 'fixture-pass' + '@www.sse.com.cn/a.pdf'},
     {"source_url": "https://www.sse.com.cn/a.pdf?token=secret"},
     {"source_url": "file:///C:/secret.pdf"}, {"source_url": "https://www.sse.com.cn/../a.pdf"},
 ])
